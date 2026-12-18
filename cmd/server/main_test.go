@@ -780,3 +780,102 @@ func TestLongFilenameBackupAndConflictCopy(t *testing.T) {
 		}
 	}
 }
+
+func TestRenameFileEndpoint(t *testing.T) {
+	srv, _, dataDir := setupTestServer(t, 5)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	client := ts.Client()
+	putFile := func(name string, data []byte) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/files/"+url.PathEscape(name), bytes.NewReader(data))
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT %s status = %d", name, resp.StatusCode)
+		}
+	}
+	doRename := func(from, to string, overwrite bool) (*http.Response, []byte) {
+		t.Helper()
+		payload, _ := json.Marshal(RenameFileRequest{From: from, To: to, Overwrite: overwrite})
+		resp, err := client.Post(ts.URL+"/api/rename", "application/json", bytes.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp, body
+	}
+
+	origBytes := []byte("design-original-bytes")
+	putFile("Old.sc", origBytes)
+	putFile("Existing.sc", []byte("existing-bytes"))
+
+	// 1. Successful rename Old.sc -> New.sc
+	resp, body := doRename("Old.sc", "New.sc", false)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("rename Old.sc -> New.sc status=%d body=%s", resp.StatusCode, body)
+	}
+	var rn RenameFileResponse
+	if err := json.Unmarshal(body, &rn); err != nil {
+		t.Fatal(err)
+	}
+	if rn.From != "Old.sc" || rn.To != "New.sc" || rn.Sha256 != shaHex(origBytes) || rn.Size != int64(len(origBytes)) {
+		t.Fatalf("unexpected rename response: %+v", rn)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "designs", "Old.sc")); !os.IsNotExist(err) {
+		t.Fatalf("Old.sc should have been removed after rename")
+	}
+	gotNew, err := os.ReadFile(filepath.Join(dataDir, "designs", "New.sc"))
+	if err != nil || !bytes.Equal(gotNew, origBytes) {
+		t.Fatalf("New.sc mismatch: err=%v body=%q", err, gotNew)
+	}
+	// Verify _renamed_ backup was created under backups/Old.sc/
+	oldBackups, err := os.ReadDir(filepath.Join(dataDir, "backups", "Old.sc"))
+	if err != nil || len(oldBackups) != 1 || !strings.Contains(oldBackups[0].Name(), "_renamed_") {
+		t.Fatalf("expected _renamed_ backup under backups/Old.sc, got err=%v entries=%v", err, oldBackups)
+	}
+
+	// 2. Collision with existing file and overwrite=false returns 409 Conflict
+	resp, _ = doRename("New.sc", "Existing.sc", false)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on collision, got %d", resp.StatusCode)
+	}
+
+	// 3. Collision with overwrite=true succeeds and backs up overwritten target
+	resp, _ = doRename("New.sc", "Existing.sc", true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on overwrite=true, got %d", resp.StatusCode)
+	}
+	gotOverwritten, _ := os.ReadFile(filepath.Join(dataDir, "designs", "Existing.sc"))
+	if !bytes.Equal(gotOverwritten, origBytes) {
+		t.Fatalf("Existing.sc after overwrite = %q, want %q", gotOverwritten, origBytes)
+	}
+	targetBackups, err := os.ReadDir(filepath.Join(dataDir, "backups", "Existing.sc"))
+	if err != nil || len(targetBackups) != 1 || !strings.Contains(targetBackups[0].Name(), "_save_") {
+		t.Fatalf("expected _save_ backup of overwritten Existing.sc, got err=%v entries=%v", err, targetBackups)
+	}
+
+	// 4. Missing source returns 404 Not Found
+	resp, _ = doRename("DoesNotExist.sc", "Elsewhere.sc", false)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing source, got %d", resp.StatusCode)
+	}
+
+	// 5. Invalid/reserved names return 400 Bad Request
+	for _, tc := range [][2]string{
+		{"../Existing.sc", "Good.sc"},
+		{"Existing.sc", "../Evil.sc"},
+		{"Existing.sc", "Part.sc.bak"},
+		{"Existing.sc", "recovery.sc"},
+	} {
+		resp, _ = doRename(tc[0], tc[1], false)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %v, got %d", tc, resp.StatusCode)
+		}
+	}
+}

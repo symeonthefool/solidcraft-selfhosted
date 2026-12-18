@@ -265,5 +265,14 @@ assert not any(n.lower().endswith(".bak") for n in names2), f".bak file leaked i
 second_entry = next((f for f in state2["files"] if f["name"] == "McpSmokeBox.sc"), None)
 assert second_entry and second_entry["sha256"] != first_entry["sha256"], (first_entry, second_entry)
 
+# 8. POST /api/rename checks: atomic rename + 409 collision protection
+req("PUT", "/api/files/CollisionTarget.sc", b"existing-data")
+st, _, _ = req("POST", "/api/rename", json.dumps({"from": "McpSmokeBox.sc", "to": "CollisionTarget.sc", "overwrite": False}).encode(), {"Content-Type": "application/json"})
+assert st == 409, f"expected 409 conflict on /api/rename, got {st}"
+st, _, rn1 = req("POST", "/api/rename", json.dumps({"from": "McpSmokeBox.sc", "to": "McpSmokeRenamed.sc", "overwrite": False}).encode(), {"Content-Type": "application/json"})
+assert st == 200 and json.loads(rn1)["to"] == "McpSmokeRenamed.sc", (st, rn1)
+st, _, rn2 = req("POST", "/api/rename", json.dumps({"from": "McpSmokeRenamed.sc", "to": "McpSmokeBox.sc", "overwrite": False}).encode(), {"Content-Type": "application/json"})
+assert st == 200 and json.loads(rn2)["to"] == "McpSmokeBox.sc", (st, rn2)
+
 print("[smoke] All API and Remote MCP checks passed!")
 PY

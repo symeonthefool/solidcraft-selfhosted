@@ -121,6 +121,20 @@ type PutFileResponse struct {
 	ConflictCopy string `json:"conflictCopy,omitempty"`
 }
 
+type RenameFileRequest struct {
+	From      string `json:"from"`
+	To        string `json:"to"`
+	Overwrite bool   `json:"overwrite"`
+}
+
+type RenameFileResponse struct {
+	From    string `json:"from"`
+	To      string `json:"to"`
+	Size    int64  `json:"size"`
+	Sha256  string `json:"sha256"`
+	MtimeMs int64  `json:"mtimeMs"`
+}
+
 type BackupEntry struct {
 	Design     string `json:"design"`
 	BackupFile string `json:"backupFile"`
@@ -502,6 +516,13 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
 
+	case p == "/api/rename":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleRenameFile(w, r)
+
 	case p == "/api/backups" || p == "/api/backups/":
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -826,6 +847,121 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request, name s
 	}
 	s.deleteCachedSha(name)
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) handleRenameFile(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "rename payload too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	var req RenameFileRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		http.Error(w, "invalid rename JSON", http.StatusBadRequest)
+		return
+	}
+	if err := ValidateDesignName(req.From); err != nil {
+		http.Error(w, fmt.Sprintf("invalid source name: %v", err), http.StatusBadRequest)
+		return
+	}
+	if err := ValidateDesignName(req.To); err != nil {
+		http.Error(w, fmt.Sprintf("invalid target name: %v", err), http.StatusBadRequest)
+		return
+	}
+
+	s.fileMu.Lock()
+	defer s.fileMu.Unlock()
+
+	fromPath := filepath.Join(s.designsDir, req.From)
+	fromInfo, err := os.Lstat(fromPath)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && !fromInfo.Mode().IsRegular()) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	fromSha, err := s.fileSha(req.From, fromPath, fromInfo)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	if req.From == req.To {
+		writeJSON(w, http.StatusOK, RenameFileResponse{
+			From:    req.From,
+			To:      req.To,
+			Size:    fromInfo.Size(),
+			Sha256:  fromSha,
+			MtimeMs: fromInfo.ModTime().UnixMilli(),
+		})
+		return
+	}
+
+	toPath := filepath.Join(s.designsDir, req.To)
+	toInfo, toErr := os.Lstat(toPath)
+	now := time.Now().UTC()
+	if toErr == nil {
+		if !toInfo.Mode().IsRegular() {
+			http.Error(w, "target is not a regular file", http.StatusBadRequest)
+			return
+		}
+		if !req.Overwrite {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "a file with that name already exists"})
+			return
+		}
+		if s.cfg.MaxBackups > 0 {
+			toSha, err := s.fileSha(req.To, toPath, toInfo)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			if err := s.createBackupLocked(req.To, toPath, "save", toSha, now); err != nil {
+				http.Error(w, fmt.Sprintf("saving target backup: %v", err), http.StatusInternalServerError)
+				return
+			}
+		}
+	} else if !errors.Is(toErr, os.ErrNotExist) {
+		http.Error(w, toErr.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	if s.cfg.MaxBackups > 0 {
+		if err := s.createBackupLocked(req.From, fromPath, "renamed", fromSha, now); err != nil {
+			http.Error(w, fmt.Sprintf("saving rename backup: %v", err), http.StatusInternalServerError)
+			return
+		}
+	}
+
+	if err := os.Rename(fromPath, toPath); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	newInfo, err := os.Lstat(toPath)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.deleteCachedSha(req.From)
+	s.setCachedSha(req.To, newInfo.Size(), newInfo.ModTime().UnixNano(), fromSha)
+
+	writeJSON(w, http.StatusOK, RenameFileResponse{
+		From:    req.From,
+		To:      req.To,
+		Size:    newInfo.Size(),
+		Sha256:  fromSha,
+		MtimeMs: newInfo.ModTime().UnixMilli(),
+	})
 }
 
 const maxFilenameBytes = 255

@@ -116,9 +116,11 @@ type PrefsState struct {
 }
 
 type StateResponse struct {
-	Files []FileEntry `json:"files"`
-	Dirs  []string    `json:"dirs"`
-	Prefs PrefsState  `json:"prefs"`
+	Files       []FileEntry `json:"files"`
+	Dirs        []string    `json:"dirs"`
+	Prefs       PrefsState  `json:"prefs"`
+	AppVersion  string      `json:"appVersion,omitempty"`
+	SyncVersion string      `json:"syncVersion,omitempty"`
 }
 
 type MkdirRequest struct {
@@ -168,6 +170,8 @@ type Server struct {
 	prefsPath       string
 	mcpTokenPath    string
 	upstreamVersion string
+	appVersion      string
+	syncVersion     string
 
 	fileMu   sync.RWMutex
 	shaMu    sync.RWMutex
@@ -189,6 +193,7 @@ type Server struct {
 	mcpClosed      bool
 	stopCh         chan struct{}
 	supervisorDone chan struct{}
+	bgWg           sync.WaitGroup
 	closeOnce      sync.Once
 }
 
@@ -322,6 +327,17 @@ func NewServer(cfg Config) (*Server, error) {
 	if verBytes, err := os.ReadFile(filepath.Join(cfg.SiteDir, "upstream-version.txt")); err == nil {
 		s.upstreamVersion = strings.TrimSpace(string(verBytes))
 	}
+	if syncVerBytes, err := os.ReadFile(filepath.Join(cfg.SiteDir, "sync-version.txt")); err == nil {
+		s.syncVersion = strings.TrimSpace(string(syncVerBytes))
+	}
+	if buildBytes, err := os.ReadFile(filepath.Join(cfg.SiteDir, "build.json")); err == nil {
+		var buildMeta struct {
+			Version string `json:"version"`
+		}
+		if json.Unmarshal(buildBytes, &buildMeta) == nil {
+			s.appVersion = strings.TrimSpace(buildMeta.Version)
+		}
+	}
 
 	if err := s.loadPrefs(); err != nil {
 		return nil, fmt.Errorf("loading prefs: %w", err)
@@ -329,6 +345,7 @@ func NewServer(cfg Config) (*Server, error) {
 
 	if !cfg.MCPEnabled {
 		close(s.supervisorDone)
+		s.startWarmShaCache()
 		return s, nil
 	}
 
@@ -344,6 +361,7 @@ func NewServer(cfg Config) (*Server, error) {
 		s.mcpRenderGPU = cfg.MCPRenderGPU == "true"
 		s.setMCPBackend(u, s.mcpRenderGPU, true)
 		close(s.supervisorDone)
+		s.startWarmShaCache()
 		return s, nil
 	}
 
@@ -379,6 +397,7 @@ func NewServer(cfg Config) (*Server, error) {
 	s.setMCPBackend(nil, useRenderGPU, false)
 
 	go s.superviseMCP(useRenderGPU)
+	s.startWarmShaCache()
 	return s, nil
 }
 
@@ -724,6 +743,8 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                true,
 		"solidcraftVersion": s.upstreamVersion,
+		"appVersion":        s.appVersion,
+		"syncVersion":       s.syncVersion,
 		"designCount":       len(files),
 		"mcp":               s.mcpHealthStatus(),
 	})
@@ -743,9 +764,11 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	s.prefsMu.RUnlock()
 
 	writeJSON(w, http.StatusOK, StateResponse{
-		Files: files,
-		Dirs:  dirs,
-		Prefs: prefs,
+		Files:       files,
+		Dirs:        dirs,
+		Prefs:       prefs,
+		AppVersion:  s.appVersion,
+		SyncVersion: s.syncVersion,
 	})
 }
 
@@ -798,9 +821,6 @@ func (s *Server) listFiles() ([]FileEntry, error) {
 }
 
 func (s *Server) listFilesAndDirs() ([]FileEntry, []string, error) {
-	s.fileMu.RLock()
-	defer s.fileMu.RUnlock()
-
 	files := make([]FileEntry, 0)
 	dirs := make([]string, 0)
 
@@ -848,6 +868,9 @@ func (s *Server) listFilesAndDirs() ([]FileEntry, []string, error) {
 			if !info.Mode().IsRegular() {
 				continue
 			}
+			if s.cfg.MaxFileBytes > 0 && info.Size() > s.cfg.MaxFileBytes {
+				continue
+			}
 			if err := ValidateFileSegment(name); err != nil {
 				continue
 			}
@@ -892,6 +915,57 @@ func (s *Server) listFilesAndDirs() ([]FileEntry, []string, error) {
 	return files, dirs, nil
 }
 
+func (s *Server) startWarmShaCache() {
+	s.bgWg.Add(1)
+	go s.warmShaCache()
+}
+
+func (s *Server) warmShaCache() {
+	defer s.bgWg.Done()
+	var walk func(curFull, curRel string, segDepth int)
+	walk = func(curFull, curRel string, segDepth int) {
+		entries, err := os.ReadDir(curFull)
+		if err != nil {
+			return
+		}
+		for _, de := range entries {
+			select {
+			case <-s.stopCh:
+				return
+			default:
+			}
+			name := de.Name()
+			fullPath := filepath.Join(curFull, name)
+			info, err := os.Lstat(fullPath)
+			if err != nil || info.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			relPath := name
+			if curRel != "" {
+				relPath = curRel + "/" + name
+			}
+			if info.Mode().IsDir() {
+				if segDepth+1 > maxDirSegments || ValidateDirSegment(name) != nil || len(relPath) > maxPathBytes {
+					continue
+				}
+				walk(fullPath, relPath, segDepth+1)
+				continue
+			}
+			if !info.Mode().IsRegular() {
+				continue
+			}
+			if s.cfg.MaxFileBytes > 0 && info.Size() > s.cfg.MaxFileBytes {
+				continue
+			}
+			if ValidateFileSegment(name) != nil || len(relPath) > maxPathBytes {
+				continue
+			}
+			_, _ = s.fileSha(relPath, fullPath, info)
+		}
+	}
+	walk(s.designsDir, "", 0)
+}
+
 func (s *Server) fileSha(name, fullPath string, info os.FileInfo) (string, error) {
 	mtimeNano := info.ModTime().UnixNano()
 	size := info.Size()
@@ -903,11 +977,30 @@ func (s *Server) fileSha(name, fullPath string, info os.FileInfo) (string, error
 		return cached.sha256, nil
 	}
 
-	sha, err := computeFileSha256(fullPath)
+	f, err := os.Open(fullPath)
 	if err != nil {
 		return "", err
 	}
-	s.setCachedSha(name, size, mtimeNano, sha)
+	defer f.Close()
+
+	st1, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !st1.Mode().IsRegular() {
+		return "", errSymlinkOrNonRegular
+	}
+
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	sha := hex.EncodeToString(h.Sum(nil))
+
+	st2, err := f.Stat()
+	if err == nil && os.SameFile(info, st1) && st1.Mode().IsRegular() && st1.Size() == st2.Size() && st1.ModTime().Equal(st2.ModTime()) {
+		s.setCachedSha(name, st1.Size(), st1.ModTime().UnixNano(), sha)
+	}
 	return sha, nil
 }
 
@@ -2129,6 +2222,7 @@ func (s *Server) Close() {
 		s.mcpMu.Unlock()
 	})
 	<-s.supervisorDone
+	s.bgWg.Wait()
 	if s.mcpTransport != nil {
 		s.mcpTransport.CloseIdleConnections()
 	}

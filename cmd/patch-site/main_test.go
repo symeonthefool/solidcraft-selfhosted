@@ -12,7 +12,7 @@ func TestPatchSiteSuccessAndIdempotence(t *testing.T) {
 	siteDir := t.TempDir()
 	syncPath := filepath.Join(t.TempDir(), "solidcraft-sync.js")
 
-	if err := os.WriteFile(syncPath, []byte("console.log('sync ready');\n"), 0o644); err != nil {
+	if err := os.WriteFile(syncPath, []byte("const SYNC_VER = '__SOLIDCRAFT_SYNC_VERSION__';\nconsole.log('sync ready', SYNC_VER);\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -32,6 +32,13 @@ dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
 /* @build */ const VERSION = "0.67.1-18292ee63ca48d8a", FILES = [{"file":"index.html","sha256":"00","size":10}];
 const RETIRE = VERSION === "dev";
 const url = (file) => new URL(file, self.registration.scope).href;
+function keep(version, files) {
+  return Promise.allSettled(files.map(async ({ file, sha256 }) => {
+    try {
+      if (await cache.match(url(file))) return;
+    } catch {}
+  }));
+}
 self.addEventListener("fetch", (event) => {
   const request = event.request;
   if (RETIRE || request.method !== "GET" || new URL(request.url).origin !== self.location.origin) return;
@@ -73,6 +80,24 @@ self.addEventListener("fetch", (event) => {
 		t.Fatalf("upstream-version.txt = %q, want 0.67.1", got)
 	}
 
+	// Verify sync-version.txt and stamped placeholder inside solidcraft-sync.js
+	syncVerBytes, err := os.ReadFile(filepath.Join(siteDir, "sync-version.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncVer := strings.TrimSpace(string(syncVerBytes))
+	if len(syncVer) != 12 {
+		t.Fatalf("sync-version.txt = %q, want 12-char hex digest prefix", syncVer)
+	}
+	stampedSyncBytes, err := os.ReadFile(filepath.Join(siteDir, "solidcraft-sync.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stampedSync := string(stampedSyncBytes)
+	if strings.Contains(stampedSync, "__SOLIDCRAFT_SYNC_VERSION__") || !strings.Contains(stampedSync, syncVer) {
+		t.Fatalf("solidcraft-sync.js was not stamped with syncVer %q:\n%s", syncVer, stampedSync)
+	}
+
 	// Verify index.html import injection
 	patchedIndexBytes, err := os.ReadFile(filepath.Join(siteDir, "index.html"))
 	if err != nil {
@@ -84,7 +109,7 @@ self.addEventListener("fetch", (event) => {
 		t.Fatalf("index.html missing module import at top of Trunk module:\n%s", patchedIndex)
 	}
 
-	// Verify sw.js API bypass and manifest hashes
+	// Verify sw.js API bypass, cross-cache reuse, and manifest hashes
 	patchedSWBytes, err := os.ReadFile(filepath.Join(siteDir, "sw.js"))
 	if err != nil {
 		t.Fatal(err)
@@ -95,8 +120,11 @@ self.addEventListener("fetch", (event) => {
 		!strings.Contains(patchedSW, `reqPath.startsWith(url("mcp/"))`) {
 		t.Fatalf("sw.js missing api/ or mcp bypass:\n%s", patchedSW)
 	}
+	if !strings.Contains(patchedSW, "/* @cross-cache-reuse */") {
+		t.Fatalf("sw.js missing cross-cache reuse marker:\n%s", patchedSW)
+	}
 
-	// Verify build.json digests match actual files on disk and exclude fonts/ & upstream-version.txt
+	// Verify build.json digests match actual files on disk and exclude fonts/, upstream-version.txt, and sync-version.txt
 	newBuildBytes, err := os.ReadFile(filepath.Join(siteDir, "build.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -111,7 +139,7 @@ self.addEventListener("fetch", (event) => {
 	seen := map[string]ManifestEntry{}
 	for _, f := range m.Files {
 		seen[f.File] = f
-		if strings.HasPrefix(f.File, "fonts/") || f.File == "sw.js" || f.File == "build.json" || f.File == "upstream-version.txt" {
+		if strings.HasPrefix(f.File, "fonts/") || f.File == "sw.js" || f.File == "build.json" || f.File == "upstream-version.txt" || f.File == "sync-version.txt" {
 			t.Fatalf("excluded file %q should not appear in build.json", f.File)
 		}
 		diskBytes, err := os.ReadFile(filepath.Join(siteDir, filepath.FromSlash(f.File)))

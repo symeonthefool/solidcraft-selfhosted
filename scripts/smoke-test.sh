@@ -67,10 +67,19 @@ if [[ "$INDEX_HTML" != *"import './solidcraft-sync.js';"* ]]; then
 fi
 
 SW_JS="$(curl -fsS "${BASE_URL}/sw.js")"
-if [[ "$SW_JS" != *'reqPath.startsWith(url("api/"))'* ]] || [[ "$SW_JS" != *'reqPath.startsWith(url("mcp/"))'* ]]; then
-  echo "ERROR: patched sw.js missing api/ or mcp/ bypass" >&2
+if [[ "$SW_JS" != *'reqPath.startsWith(url("api/"))'* ]] || [[ "$SW_JS" != *'reqPath.startsWith(url("mcp/"))'* ]] || [[ "$SW_JS" != *'/* @cross-cache-reuse */'* ]]; then
+  echo "ERROR: patched sw.js missing api/, mcp/ bypass, or cross-cache reuse marker" >&2
   exit 1
 fi
+
+STATE_VERSIONS="$(curl -fsS "${BASE_URL}/api/state")"
+python3 - <<'PY' "$STATE_VERSIONS"
+import json, sys
+st = json.loads(sys.argv[1])
+assert st.get("appVersion"), f"missing appVersion in /api/state: {st}"
+assert st.get("syncVersion"), f"missing syncVersion in /api/state: {st}"
+print(f"[smoke] Version check OK: appVersion={st['appVersion']} syncVersion={st['syncVersion']}")
+PY
 
 echo "[smoke] Verifying every file in build.json matches SHA-256 over HTTP..."
 BUILD_JSON="$(curl -fsS "${BASE_URL}/build.json")"

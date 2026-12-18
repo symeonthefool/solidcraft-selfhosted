@@ -17,12 +17,17 @@ import (
 )
 
 const (
-	buildMarker      = "/* @build */"
-	syncImportStmt   = "import './solidcraft-sync.js';"
-	swAPIBypassLine  = `  const reqPath = request.url.split(/[?#]/)[0]; if (reqPath.startsWith(url("api/")) || reqPath === url("mcp") || reqPath.startsWith(url("mcp/"))) return;`
-	swFetchAnchor    = "const request = event.request;"
-	syncScriptTarget = "solidcraft-sync.js"
-	upstreamVerFile  = "upstream-version.txt"
+	buildMarker             = "/* @build */"
+	syncImportStmt          = "import './solidcraft-sync.js';"
+	swAPIBypassLine         = `  const reqPath = request.url.split(/[?#]/)[0]; if (reqPath.startsWith(url("api/")) || reqPath === url("mcp") || reqPath.startsWith(url("mcp/"))) return;`
+	swFetchAnchor           = "const request = event.request;"
+	swKeepCacheMatchAnchor  = "if (await cache.match(url(file))) return;"
+	swCrossCacheReuseMarker = "/* @cross-cache-reuse */"
+	swCrossCacheReuseLine   = `          /* @cross-cache-reuse */ for (const other of new Set([CACHE, ...(await caches.keys())])) { if (!other.startsWith(CACHE_PREFIX) || other === name) continue; const prev = await caches.match(url(file), { cacheName: other }).catch(() => null); if (!prev) continue; const prevBody = await prev.arrayBuffer().catch(() => null); if (prevBody && hex(await crypto.subtle.digest("SHA-256", prevBody)) === sha256) { await cache.put(url(file), new Response(prevBody, { headers: prev.headers })); return; } }`
+	syncScriptTarget        = "solidcraft-sync.js"
+	upstreamVerFile         = "upstream-version.txt"
+	syncVerPlaceholder      = "__SOLIDCRAFT_SYNC_VERSION__"
+	syncVerFile             = "sync-version.txt"
 )
 
 var trailingBuildHashRe = regexp.MustCompile(`-[0-9a-f]{8,64}$`)
@@ -77,14 +82,19 @@ func PatchSite(siteDir, syncScriptPath string) error {
 		return fmt.Errorf("writing %s: %w", upstreamVerFile, err)
 	}
 
-	syncBytes, err := os.ReadFile(syncScriptPath)
+	rawSyncBytes, err := os.ReadFile(syncScriptPath)
 	if err != nil {
 		return fmt.Errorf("reading sync script %s: %w", syncScriptPath, err)
 	}
-	if len(bytes.TrimSpace(syncBytes)) == 0 {
+	if len(bytes.TrimSpace(rawSyncBytes)) == 0 {
 		return errors.New("sync script is empty")
 	}
-	if err := os.WriteFile(filepath.Join(siteDir, syncScriptTarget), syncBytes, 0o644); err != nil {
+	syncVer := sha256Hex(rawSyncBytes)[:12]
+	if err := os.WriteFile(filepath.Join(siteDir, syncVerFile), []byte(syncVer+"\n"), 0o644); err != nil {
+		return fmt.Errorf("writing %s: %w", syncVerFile, err)
+	}
+	stampedSyncBytes := bytes.ReplaceAll(rawSyncBytes, []byte(syncVerPlaceholder), []byte(syncVer))
+	if err := os.WriteFile(filepath.Join(siteDir, syncScriptTarget), stampedSyncBytes, 0o644); err != nil {
 		return fmt.Errorf("writing %s: %w", syncScriptTarget, err)
 	}
 
@@ -175,6 +185,15 @@ func patchServiceWorker(sw string, newVersion string, manifestJSON []byte) (stri
 		sw = sw[:insertAt] + "\n" + swAPIBypassLine + sw[insertAt:]
 	}
 
+	if !strings.Contains(sw, swCrossCacheReuseMarker) && strings.Contains(sw, "function keep(") {
+		keepIdx := strings.Index(sw, swKeepCacheMatchAnchor)
+		if keepIdx == -1 {
+			return "", fmt.Errorf("expected keep anchor %q not found in sw.js", swKeepCacheMatchAnchor)
+		}
+		insertAt := keepIdx + len(swKeepCacheMatchAnchor)
+		sw = sw[:insertAt] + "\n" + swCrossCacheReuseLine + sw[insertAt:]
+	}
+
 	verJSON, err := marshalNoEscape(newVersion)
 	if err != nil {
 		return "", err
@@ -215,7 +234,7 @@ func collectManifest(siteDir string) ([]ManifestEntry, error) {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
-		if rel == "sw.js" || rel == "build.json" || rel == upstreamVerFile || strings.HasPrefix(rel, "fonts/") {
+		if rel == "sw.js" || rel == "build.json" || rel == upstreamVerFile || rel == syncVerFile || strings.HasPrefix(rel, "fonts/") {
 			return nil
 		}
 		data, err := os.ReadFile(path)

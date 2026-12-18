@@ -27,6 +27,8 @@ const LOCAL_FILE_PREFIX = "solidcraft.file.";
 const BOOTSTRAP_TIMEOUT_MS = 4000;
 const POLL_INTERVAL_MS = 8000;
 const PREFS_DEBOUNCE_MS = 250;
+const CLIENT_SYNC_VERSION = "__SOLIDCRAFT_SYNC_VERSION__";
+const DIALOG_STATE_TIMEOUT_MS = 20000;
 const MAX_PATH_BYTES = 1024;
 const MAX_PATH_SEGMENTS = 16;
 const MAX_DIR_SEGMENTS = MAX_PATH_SEGMENTS - 1;
@@ -226,6 +228,7 @@ let toastTimer = null;
 let bootstrapDone = false;
 let initialSyncCompleted = false;
 let lastDialogDir = "";
+let serverUiOutdated = false;
 let pendingAutoPickOpenRelPath = null;
 let pendingAutoPickTimer = null;
 
@@ -1051,6 +1054,76 @@ async function fetchStateWithTimeout(timeoutMs) {
   }
 }
 
+function isClientSyncOutdated(state) {
+  return Boolean(
+    state &&
+      typeof state.syncVersion === "string" &&
+      state.syncVersion.length > 0 &&
+      CLIENT_SYNC_VERSION &&
+      !CLIENT_SYNC_VERSION.startsWith("__") &&
+      state.syncVersion !== CLIENT_SYNC_VERSION
+  );
+}
+
+async function triggerClientAppUpdate() {
+  if (
+    typeof navigator !== "undefined" &&
+    "serviceWorker" in navigator &&
+    typeof navigator.serviceWorker.getRegistrations === "function"
+  ) {
+    try {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      let waitingForSwitch = false;
+      let finishSwitch = null;
+      let timerId = null;
+      const onChange = () => {
+        if (timerId !== null) {
+          clearTimeout(timerId);
+          timerId = null;
+        }
+        navigator.serviceWorker.removeEventListener("controllerchange", onChange);
+        if (finishSwitch) finishSwitch();
+      };
+      const switchPromise = new Promise((resolve) => {
+        finishSwitch = resolve;
+      });
+      navigator.serviceWorker.addEventListener("controllerchange", onChange);
+      await Promise.all(
+        regs.map(async (reg) => {
+          try {
+            await reg.update();
+            if (reg.installing || reg.waiting) {
+              waitingForSwitch = true;
+            }
+          } catch {}
+        })
+      );
+      if (waitingForSwitch) {
+        timerId = setTimeout(onChange, 2500);
+        await switchPromise;
+      } else {
+        onChange();
+      }
+    } catch {}
+  }
+  window.location.reload();
+}
+
+function checkServerUiVersion(state) {
+  if (!isClientSyncOutdated(state)) return;
+  const firstDetect = !serverUiOutdated;
+  serverUiOutdated = true;
+  if (firstDetect || !reloadBannerEl) {
+    showReloadBanner("SolidCraft web UI was updated on the server.", {
+      openLabel: "Update UI",
+      onOpen: async () => {
+        await triggerClientAppUpdate();
+        return false;
+      },
+    });
+  }
+}
+
 function normalizePrefsItemsForCompare(items) {
   const out = {};
   if (!items || typeof items !== "object") return out;
@@ -1341,6 +1414,7 @@ async function bootstrapPrefsAndStartFileSync() {
   let stateFiles = [];
   try {
     const state = await fetchStateWithTimeout(BOOTSTRAP_TIMEOUT_MS);
+    checkServerUiVersion(state);
     await reconcilePrefsOnConnect(state.prefs, false);
     stateFiles = Array.isArray(state.files) ? state.files : [];
   } catch (err) {
@@ -1735,6 +1809,7 @@ async function checkForRemoteUpdates() {
   pollInFlight = true;
   try {
     const state = await fetchStateWithTimeout(4000);
+    checkServerUiVersion(state);
     await reconcilePrefsOnConnect(state.prefs, true);
 
     const remoteFiles = Array.isArray(state.files) ? state.files : [];
@@ -2081,7 +2156,8 @@ function computeDirSet(files, serverDirs) {
 
 async function fetchServerFileList() {
   try {
-    const state = await fetchStateWithTimeout(4000);
+    const state = await fetchStateWithTimeout(DIALOG_STATE_TIMEOUT_MS);
+    checkServerUiVersion(state);
     await reconcilePrefsOnConnect(state.prefs, true);
     const files = Array.isArray(state.files) ? state.files.filter((f) => f && isSyncableDesignPath(f.name)) : [];
     const dirs = computeDirSet(files, Array.isArray(state.dirs) ? state.dirs : []);
@@ -2666,6 +2742,7 @@ function openServerFileDialog({ mode, options = {} }) {
 
     const panel = document.createElement("div");
     panel.id = "solidcraft-file-dialog";
+    panel.dataset.syncVersion = CLIENT_SYNC_VERSION;
     panel.tabIndex = -1;
     backdrop.appendChild(panel);
 
@@ -2702,6 +2779,7 @@ function openServerFileDialog({ mode, options = {} }) {
     let existingMap = new Map();
     let currentDir = initialDir;
     let offlineMode = false;
+    let loadingList = true;
     let sortMode = "newest"; // "newest" | "name"
     let filterText = "";
     let selectedName = null;
@@ -2973,7 +3051,7 @@ function openServerFileDialog({ mode, options = {} }) {
       submitBtn.textContent = isConfirm ? "Overwrite" : "Save";
       submitBtn.classList.toggle("sc-fd-btn-danger", isConfirm);
       submitBtn.classList.toggle("sc-fd-btn-primary", !isConfirm);
-      submitBtn.disabled = busy || !targetRelPath;
+      submitBtn.disabled = busy || loadingList || !targetRelPath;
 
       if (replaceRow && replaceCheckbox && replaceText) {
         const replaceRel = getInitialReplaceRelPath();
@@ -3216,7 +3294,7 @@ function openServerFileDialog({ mode, options = {} }) {
     }
 
     async function submitSave() {
-      if (!isSave || !filenameInput || busy) return;
+      if (!isSave || !filenameInput || busy || loadingList) return;
       const finalRelPath = resolveDialogSavePath(currentDir, filenameInput.value, defaultExt);
       if (!finalRelPath || !isSyncableDesignPath(finalRelPath)) {
         showAlert("Invalid file or folder path. Avoid backslashes, leading dots, and reserved extensions (.bak, .tmp, .crswap).");
@@ -3441,15 +3519,18 @@ function openServerFileDialog({ mode, options = {} }) {
       if (visibleFolders.length === 0 && visibleFiles.length === 0) {
         const empty = document.createElement("div");
         empty.className = "sc-fd-empty";
-        empty.textContent = needle
-          ? `No server files or folders match "${filterText.trim()}".`
-          : offlineMode
-            ? currentDir
-              ? `No cached files in "${currentDir}" offline.`
-              : "Offline (showing cached OPFS files)."
-            : currentDir
-              ? `Folder "${currentDir}" is empty.`
-              : "No saved designs on the server yet.";
+        empty.textContent =
+          loadingList && allFiles.length === 0 && allDirs.length === 0
+            ? "Loading server files & folders…"
+            : needle
+              ? `No server files or folders match "${filterText.trim()}".`
+              : offlineMode
+                ? currentDir
+                  ? `No cached files in "${currentDir}" offline.`
+                  : "Offline (showing cached OPFS files)."
+                : currentDir
+                  ? `Folder "${currentDir}" is empty.`
+                  : "No saved designs on the server yet.";
         listEl.appendChild(empty);
         return;
       }
@@ -3630,6 +3711,7 @@ function openServerFileDialog({ mode, options = {} }) {
     async function reloadFileList() {
       const { files, dirs, offline } = await fetchServerFileList();
       if (closed) return;
+      loadingList = false;
       allFiles = files;
       allDirs = dirs;
       dirSet = new Set(dirs);
@@ -3641,6 +3723,8 @@ function openServerFileDialog({ mode, options = {} }) {
       }
       if (offline) {
         showAlert("Server unreachable — showing locally cached OPFS files.", true);
+      } else if (serverUiOutdated) {
+        showAlert("A newer SolidCraft web UI is available on the server — click Update UI (or press Ctrl+Shift+R) to reload.", true);
       }
       renderBreadcrumbs();
       renderList();
@@ -3741,6 +3825,7 @@ function openServerFileDialog({ mode, options = {} }) {
 
     document.body.appendChild(backdrop);
     renderBreadcrumbs();
+    renderList();
     updateSaveControls();
     updateOpenControls();
 

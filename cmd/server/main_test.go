@@ -1192,3 +1192,112 @@ func TestSubfoldersMkdirRenameBackupsConflictsAndSymlinks(t *testing.T) {
 		t.Fatalf("outside secret was modified or deleted via symlink! err=%v content=%q", err, curSecret)
 	}
 }
+
+func TestVersionsAndHostCADLayout(t *testing.T) {
+	siteDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(siteDir, "upstream-version.txt"), []byte("0.67.1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(siteDir, "sync-version.txt"), []byte("abc123def456\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(siteDir, "build.json"), []byte(`{"version":"0.67.1-deadbeefcafebabe","files":[]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	designsDir := filepath.Join(dataDir, "designs")
+	for _, d := range []string{"01-assemblies", "Brackets", "enclosures", "mounts", ".git", ".stfolder"} {
+		if err := os.MkdirAll(filepath.Join(designsDir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, content := range map[string]string{
+		".gitignore":      "*.bak\n",
+		"smoke.eval.json": "{}",
+		"smoke.sc":        "smoke-design",
+		"smoke.step":      "ISO-10303-21;",
+		"huge.sc":         strings.Repeat("x", 2048),
+	} {
+		if err := os.WriteFile(filepath.Join(designsDir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	srv, err := NewServer(Config{
+		ListenAddr:   ":0",
+		SiteDir:      siteDir,
+		DataDir:      dataDir,
+		MaxBackups:   5,
+		MaxFileBytes: 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Check /api/healthz version fields.
+	hzResp, err := http.Get(ts.URL + "/api/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hzResp.Body.Close()
+	if hzResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/healthz status = %d", hzResp.StatusCode)
+	}
+	var hz struct {
+		OK                bool   `json:"ok"`
+		SolidCraftVersion string `json:"solidcraftVersion"`
+		AppVersion        string `json:"appVersion"`
+		SyncVersion       string `json:"syncVersion"`
+		DesignCount       int    `json:"designCount"`
+	}
+	if err := json.NewDecoder(hzResp.Body).Decode(&hz); err != nil {
+		t.Fatal(err)
+	}
+	if !hz.OK || hz.SolidCraftVersion != "0.67.1" || hz.AppVersion != "0.67.1-deadbeefcafebabe" || hz.SyncVersion != "abc123def456" {
+		t.Fatalf("unexpected /api/healthz payload: %+v", hz)
+	}
+	if hz.DesignCount != 3 {
+		t.Fatalf("healthz designCount = %d, want 3 (huge.sc and dotfiles excluded)", hz.DesignCount)
+	}
+
+	// Check /api/state dirs, files, and version fields.
+	stResp, err := http.Get(ts.URL + "/api/state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stResp.Body.Close()
+	if stResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/state status = %d", stResp.StatusCode)
+	}
+	var st StateResponse
+	if err := json.NewDecoder(stResp.Body).Decode(&st); err != nil {
+		t.Fatal(err)
+	}
+	if st.AppVersion != "0.67.1-deadbeefcafebabe" || st.SyncVersion != "abc123def456" {
+		t.Fatalf("unexpected /api/state versions: app=%q sync=%q", st.AppVersion, st.SyncVersion)
+	}
+	wantDirs := []string{"01-assemblies", "Brackets", "enclosures", "mounts"}
+	if len(st.Dirs) != len(wantDirs) {
+		t.Fatalf("dirs = %v, want %v", st.Dirs, wantDirs)
+	}
+	for i := range wantDirs {
+		if st.Dirs[i] != wantDirs[i] {
+			t.Fatalf("dirs = %v, want %v", st.Dirs, wantDirs)
+		}
+	}
+	wantFiles := []string{"smoke.eval.json", "smoke.sc", "smoke.step"}
+	if len(st.Files) != len(wantFiles) {
+		t.Fatalf("files = %+v, want %v", st.Files, wantFiles)
+	}
+	for i := range wantFiles {
+		if st.Files[i].Name != wantFiles[i] {
+			t.Fatalf("files[%d] = %q, want %q", i, st.Files[i].Name, wantFiles[i])
+		}
+	}
+}

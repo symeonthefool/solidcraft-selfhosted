@@ -1,0 +1,6 @@
+/data/
+*.exe
+*.out
+solidcraft-server
+patch-site
+.DS_Store

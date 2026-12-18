@@ -597,10 +597,10 @@ async function syncOpfsOnBootstrap(stateFiles) {
     }
 
     // Local copy was edited offline (or pre-existing unsynced local file differs from server).
-    // If server also changed (or never tracked), sending prevSha || ZERO_SHA preserves server's version as a conflict copy.
+    // If server also changed (or never tracked), sending prevSha || ZERO_SHA256 preserves server's version as a conflict copy.
     const file = await local.handle.getFile();
     const localBytes = await file.arrayBuffer();
-    const uploaded = await uploadDesignBytes(entry.name, localBytes, prevSha || ZERO_SHA);
+    const uploaded = await uploadDesignBytes(entry.name, localBytes, prevSha || ZERO_SHA256);
     serverShas.set(entry.name, uploaded.sha256);
     manifest[entry.name] = uploaded.sha256;
     if (uploaded.conflictCopy) {

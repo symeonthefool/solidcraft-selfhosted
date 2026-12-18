@@ -22,21 +22,38 @@ const SYNCED_PREF_KEYS = [
 const MANIFEST_STORAGE_KEY = "__solidcraft_sync_manifest_v1";
 const PREFS_REV_STORAGE_KEY = "__solidcraft_sync_prefs_rev_v1";
 const PENDING_OPEN_SESSION_KEY = "__solidcraft_sync_pending_open_v1";
+const DISK_ID_MAP_STORAGE_KEY = "__solidcraft_sync_disk_ids_v1";
 const LOCAL_FILE_PREFIX = "solidcraft.file.";
 const BOOTSTRAP_TIMEOUT_MS = 4000;
 const POLL_INTERVAL_MS = 8000;
 const PREFS_DEBOUNCE_MS = 250;
+const MAX_PATH_BYTES = 1024;
+const MAX_PATH_SEGMENTS = 16;
+const MAX_DIR_SEGMENTS = MAX_PATH_SEGMENTS - 1;
 
 const RESERVED_FILES = new Set(["recovery.sc", "recovery.solidcraft", "recovery.json"]);
+const RESERVED_DIRS = new Set(["display-cache", "__local_imports"]);
 
-function isSyncableUserFile(name) {
-  if (typeof name !== "string" || name.length === 0 || name.length > 255) return false;
+const utf8Encoder = new TextEncoder();
+
+function utf8ByteLen(s) {
+  return utf8Encoder.encode(String(s || "")).length;
+}
+
+function hasControlChars(s) {
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function isSyncableFileSegment(name) {
+  if (typeof name !== "string" || name.length === 0) return false;
+  if (utf8ByteLen(name) > 255) return false;
   if (name === "." || name === ".." || name.startsWith(".")) return false;
   if (name.includes("/") || name.includes("\\")) return false;
-  for (let i = 0; i < name.length; i++) {
-    const code = name.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) return false;
-  }
+  if (hasControlChars(name)) return false;
   const lower = name.toLowerCase();
   if (RESERVED_FILES.has(lower)) return false;
   if (lower.startsWith("keep-")) return false;
@@ -44,6 +61,67 @@ function isSyncableUserFile(name) {
     return false;
   }
   return true;
+}
+
+function isValidDirSegment(name) {
+  if (typeof name !== "string" || name.length === 0) return false;
+  if (utf8ByteLen(name) > 255) return false;
+  if (name === "." || name === ".." || name.startsWith(".")) return false;
+  if (name.includes("/") || name.includes("\\")) return false;
+  if (hasControlChars(name)) return false;
+  const lower = name.toLowerCase();
+  if (RESERVED_DIRS.has(lower) || lower.startsWith("channel-")) return false;
+  return true;
+}
+
+function isValidDirPath(relDir) {
+  if (typeof relDir !== "string" || relDir.length === 0) return false;
+  if (utf8ByteLen(relDir) > MAX_PATH_BYTES) return false;
+  if (relDir.includes("\\") || relDir.startsWith("/") || relDir.endsWith("/")) return false;
+  const segs = relDir.split("/");
+  if (segs.length === 0 || segs.length > MAX_DIR_SEGMENTS) return false;
+  for (const seg of segs) {
+    if (!isValidDirSegment(seg)) return false;
+  }
+  return true;
+}
+
+function isSyncableDesignPath(relPath) {
+  if (typeof relPath !== "string" || relPath.length === 0) return false;
+  if (utf8ByteLen(relPath) > MAX_PATH_BYTES) return false;
+  if (relPath.includes("\\") || relPath.startsWith("/") || relPath.endsWith("/")) return false;
+  const segs = relPath.split("/");
+  if (segs.length === 0 || segs.length > MAX_PATH_SEGMENTS) return false;
+  for (let i = 0; i < segs.length - 1; i++) {
+    if (!isValidDirSegment(segs[i])) return false;
+  }
+  return isSyncableFileSegment(segs[segs.length - 1]);
+}
+
+function isSyncableUserFile(name) {
+  return isSyncableDesignPath(name);
+}
+
+function splitRelPath(relPath) {
+  const s = String(relPath || "");
+  const idx = s.lastIndexOf("/");
+  if (idx === -1) return { dir: "", base: s };
+  return { dir: s.slice(0, idx), base: s.slice(idx + 1) };
+}
+
+function joinRelPath(dir, tail) {
+  const d = String(dir || "").replace(/^\/+|\/+$/g, "");
+  const t = String(tail || "").replace(/^\/+|\/+$/g, "");
+  if (!d) return t;
+  if (!t) return d;
+  return `${d}/${t}`;
+}
+
+function encodeDesignApiPath(relPath) {
+  return String(relPath || "")
+    .split("/")
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
 }
 
 // Step 1: Clear native OS disk pickers (non-OPFS insecure contexts stay undefined; secure OPFS contexts
@@ -91,6 +169,10 @@ const origGetDirectoryHandle = hasOpfs ? FileSystemDirectoryHandle.prototype.get
 const origRemoveEntry = hasOpfs ? FileSystemDirectoryHandle.prototype.removeEntry : null;
 const origValues = hasOpfs ? FileSystemDirectoryHandle.prototype.values : null;
 const origEntries = hasOpfs ? FileSystemDirectoryHandle.prototype.entries : null;
+const origResolve =
+  hasOpfs && typeof FileSystemDirectoryHandle.prototype.resolve === "function"
+    ? FileSystemDirectoryHandle.prototype.resolve
+    : null;
 const origAsyncIterator = hasOpfs ? FileSystemDirectoryHandle.prototype[Symbol.asyncIterator] : null;
 const origCreateWritable = hasOpfs ? FileSystemFileHandle.prototype.createWritable : null;
 const origStreamClose = hasOpfs
@@ -114,6 +196,8 @@ const importFileHandles = new WeakSet();
 const pendingReplaceOldName = new WeakMap();
 const trackedStreams = new WeakMap();
 const activeWriteCounts = new Map();
+const recentPickedRelPathByBaseName = new Map();
+const activeBaseNameToRelPath = new Map();
 
 function beginActiveWrite(name) {
   if (!name) return;
@@ -141,6 +225,9 @@ let reloadBannerEl = null;
 let toastTimer = null;
 let bootstrapDone = false;
 let initialSyncCompleted = false;
+let lastDialogDir = "";
+let pendingAutoPickOpenRelPath = null;
+let pendingAutoPickTimer = null;
 
 function apiUrl(relPath) {
   return new URL(relPath, document.baseURI || window.location.href).href;
@@ -250,19 +337,205 @@ function applyLoadingToneFromLocalStorage() {
 }
 
 const SOLIDCRAFT_PREFS_KEYS = new Set(["solidcraft.prefs", "rc:solidcraft.prefs", "edge:solidcraft.prefs"]);
-const DISK_PATH_RE = /^\/disk\/[^/]+\/([^/]+)$/;
+const DISK_PATH_RE = /^\/disk\/([^/]+)\/([^/]+)$/;
 
-function canonicalizeDesignPath(p) {
+function loadDiskIdMap() {
+  try {
+    const raw = safeGetItem(DISK_ID_MAP_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {}
+  return {};
+}
+
+function saveDiskIdMap(map) {
+  try {
+    safeSetItem(DISK_ID_MAP_STORAGE_KEY, JSON.stringify(map));
+  } catch {}
+}
+
+function rememberPickedPath(baseName, relPath) {
+  if (!baseName || !relPath) return;
+  recentPickedRelPathByBaseName.set(baseName, relPath);
+  activeBaseNameToRelPath.set(baseName, relPath);
+  lastDialogDir = splitRelPath(relPath).dir;
+}
+
+function forgetDiskIdsForRelPath(relPath) {
+  if (!relPath) return [];
+  const map = loadDiskIdMap();
+  const removedDiskPaths = [];
+  const { base } = splitRelPath(relPath);
+  let changed = false;
+  for (const [id, mapped] of Object.entries(map)) {
+    if (mapped === relPath) {
+      removedDiskPaths.push(`/disk/${id}/${base}`);
+      delete map[id];
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveDiskIdMap(map);
+  }
+  if (activeBaseNameToRelPath.get(base) === relPath) {
+    activeBaseNameToRelPath.delete(base);
+  }
+  return removedDiskPaths;
+}
+
+function trackDiskIdsFromPrefs(rawStr) {
+  if (typeof rawStr !== "string") return;
+  try {
+    const parsed = JSON.parse(rawStr);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    if (!Array.isArray(parsed.recent)) return;
+    const map = loadDiskIdMap();
+    let changed = false;
+    for (const item of parsed.recent) {
+      const m = typeof item === "string" ? DISK_PATH_RE.exec(item) : null;
+      if (!m) continue;
+      const diskId = m[1];
+      const baseName = m[2];
+      if (!Object.prototype.hasOwnProperty.call(map, diskId)) {
+        const picked = recentPickedRelPathByBaseName.get(baseName);
+        if (picked && splitRelPath(picked).base === baseName) {
+          map[diskId] = picked;
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      saveDiskIdMap(map);
+    }
+  } catch {}
+}
+
+function canonicalizeDesignPath(p, options = {}) {
+  const forServer = Boolean(options.forServer);
   if (typeof p !== "string") return p;
   if (p.startsWith("/opfs/")) return p;
   const m = DISK_PATH_RE.exec(p);
-  if (m && isSyncableUserFile(m[1])) {
-    return `/opfs/${m[1]}`;
+  if (!m) return p;
+
+  const diskId = m[1];
+  const baseName = m[2];
+  const map = loadDiskIdMap();
+  const mappedRel = map[diskId];
+
+  if (mappedRel && mappedRel.includes("/")) {
+    if (!isSyncableDesignPath(mappedRel) || splitRelPath(mappedRel).base !== baseName) {
+      return null;
+    }
+    return forServer ? null : p;
   }
-  return p;
+
+  if (isSyncableFileSegment(baseName)) {
+    if (forServer && serverShas.size > 0 && !serverShas.has(baseName) && mappedRel !== baseName) {
+      return null;
+    }
+    return `/opfs/${baseName}`;
+  }
+  return forServer ? null : p;
 }
 
-function normalizeSolidcraftPrefsString(rawStr) {
+function extractLocalSubfolderRecentEntries(rawStr) {
+  const entries = [];
+  const openedAt = {};
+  const forgotten = new Set();
+  if (typeof rawStr !== "string") return { entries, openedAt, forgotten };
+  try {
+    const parsed = JSON.parse(rawStr);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { entries, openedAt, forgotten };
+    }
+    const map = loadDiskIdMap();
+    const isSubfolderDisk = (p) => {
+      const m = typeof p === "string" ? DISK_PATH_RE.exec(p) : null;
+      if (!m) return false;
+      const mapped = map[m[1]];
+      return Boolean(mapped && mapped.includes("/") && isSyncableDesignPath(mapped) && splitRelPath(mapped).base === m[2]);
+    };
+    if (Array.isArray(parsed.recent)) {
+      for (const p of parsed.recent) {
+        if (isSubfolderDisk(p)) entries.push(p);
+      }
+    }
+    if (parsed.recent_opened_at && typeof parsed.recent_opened_at === "object" && !Array.isArray(parsed.recent_opened_at)) {
+      for (const [k, ts] of Object.entries(parsed.recent_opened_at)) {
+        if (isSubfolderDisk(k)) openedAt[k] = ts;
+      }
+    }
+    if (Array.isArray(parsed.recent_forgotten)) {
+      for (const p of parsed.recent_forgotten) {
+        if (isSubfolderDisk(p)) forgotten.add(p);
+      }
+    }
+  } catch {}
+  return { entries, openedAt, forgotten };
+}
+
+function mergeLocalSubfolderEntriesIntoPrefsString(newRawStr, oldRawStr) {
+  if (typeof newRawStr !== "string" || typeof oldRawStr !== "string") return newRawStr;
+  const local = extractLocalSubfolderRecentEntries(oldRawStr);
+  if (local.entries.length === 0 && Object.keys(local.openedAt).length === 0 && local.forgotten.size === 0) {
+    return newRawStr;
+  }
+  try {
+    const parsed = JSON.parse(newRawStr);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return newRawStr;
+    let changed = false;
+
+    if (local.entries.length > 0) {
+      const cur = Array.isArray(parsed.recent) ? parsed.recent : [];
+      const merged = [...local.entries];
+      const seen = new Set(local.entries);
+      for (const item of cur) {
+        if (typeof item === "string" && !seen.has(item)) {
+          seen.add(item);
+          merged.push(item);
+        }
+      }
+      parsed.recent = merged;
+      changed = true;
+    }
+
+    if (Object.keys(local.openedAt).length > 0) {
+      const curOpened =
+        parsed.recent_opened_at && typeof parsed.recent_opened_at === "object" && !Array.isArray(parsed.recent_opened_at)
+          ? { ...parsed.recent_opened_at }
+          : {};
+      for (const [k, ts] of Object.entries(local.openedAt)) {
+        if (!Object.prototype.hasOwnProperty.call(curOpened, k)) {
+          curOpened[k] = ts;
+          changed = true;
+        }
+      }
+      parsed.recent_opened_at = curOpened;
+    }
+
+    if (local.forgotten.size > 0) {
+      const curF = Array.isArray(parsed.recent_forgotten) ? [...parsed.recent_forgotten] : [];
+      const seenF = new Set(curF);
+      for (const item of local.forgotten) {
+        if (!seenF.has(item)) {
+          seenF.add(item);
+          curF.push(item);
+          changed = true;
+        }
+      }
+      parsed.recent_forgotten = curF;
+    }
+
+    return changed ? JSON.stringify(parsed) : newRawStr;
+  } catch {
+    return newRawStr;
+  }
+}
+
+function normalizeSolidcraftPrefsString(rawStr, options = {}) {
   if (typeof rawStr !== "string") return rawStr;
   try {
     const parsed = JSON.parse(rawStr);
@@ -274,7 +547,7 @@ function normalizeSolidcraftPrefsString(rawStr) {
       const seen = new Set();
       let recentChanged = false;
       for (const item of parsed.recent) {
-        const mapped = canonicalizeDesignPath(item);
+        const mapped = canonicalizeDesignPath(item, options);
         if (mapped !== item) recentChanged = true;
         if (typeof mapped === "string" && !seen.has(mapped)) {
           seen.add(mapped);
@@ -293,8 +566,12 @@ function normalizeSolidcraftPrefsString(rawStr) {
       const nextOpened = {};
       let openedChanged = false;
       for (const [k, ts] of Object.entries(parsed.recent_opened_at)) {
-        const mapped = canonicalizeDesignPath(k);
+        const mapped = canonicalizeDesignPath(k, options);
         if (mapped !== k) openedChanged = true;
+        if (typeof mapped !== "string") {
+          openedChanged = true;
+          continue;
+        }
         if (Object.prototype.hasOwnProperty.call(nextOpened, mapped)) {
           openedChanged = true;
           nextOpened[mapped] = Math.max(Number(nextOpened[mapped]) || 0, Number(ts) || 0);
@@ -313,7 +590,7 @@ function normalizeSolidcraftPrefsString(rawStr) {
       const seen = new Set();
       let fChanged = false;
       for (const item of parsed.recent_forgotten) {
-        const mapped = canonicalizeDesignPath(item);
+        const mapped = canonicalizeDesignPath(item, options);
         if (mapped !== item) fChanged = true;
         if (typeof mapped === "string" && !seen.has(mapped)) {
           seen.add(mapped);
@@ -338,17 +615,20 @@ function normalizeLocalStoredPrefs() {
   for (const key of SOLIDCRAFT_PREFS_KEYS) {
     const val = safeGetItem(key);
     if (val === null) continue;
-    const norm = normalizeSolidcraftPrefsString(val);
+    const norm = normalizeSolidcraftPrefsString(val, { forServer: false });
     if (norm !== val) {
       safeSetItem(key, norm);
     }
   }
 }
 
-function rewriteRecentDesignInLocalPrefs(oldName, newNameOrNull) {
-  if (!oldName) return;
-  const oldOpfs = `/opfs/${oldName}`;
-  const newOpfs = newNameOrNull ? `/opfs/${newNameOrNull}` : null;
+function rewriteRecentDesignInLocalPrefs(oldRelPath, newRelPathOrNull) {
+  if (!oldRelPath) return;
+  const oldIsRoot = !oldRelPath.includes("/");
+  const newIsRoot = Boolean(newRelPathOrNull && !newRelPathOrNull.includes("/"));
+  const oldOpfs = oldIsRoot ? `/opfs/${oldRelPath}` : null;
+  const newOpfs = newIsRoot ? `/opfs/${newRelPathOrNull}` : null;
+  const removedDiskPaths = new Set(forgetDiskIdsForRelPath(oldRelPath));
   let anyChanged = false;
 
   for (const key of SOLIDCRAFT_PREFS_KEYS) {
@@ -359,14 +639,22 @@ function rewriteRecentDesignInLocalPrefs(oldName, newNameOrNull) {
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
       let changed = false;
 
+      const mapPath = (entry) => {
+        if (removedDiskPaths.has(entry)) {
+          return newOpfs;
+        }
+        const canonical = canonicalizeDesignPath(entry, { forServer: false });
+        if (oldOpfs && canonical === oldOpfs) {
+          return newOpfs;
+        }
+        return canonical;
+      };
+
       if (Array.isArray(parsed.recent)) {
         const nextRecent = [];
         const seen = new Set();
         for (const entry of parsed.recent) {
-          let mapped = canonicalizeDesignPath(entry);
-          if (mapped === oldOpfs) {
-            mapped = newOpfs;
-          }
+          const mapped = mapPath(entry);
           if (mapped !== entry) changed = true;
           if (typeof mapped === "string" && !seen.has(mapped)) {
             seen.add(mapped);
@@ -382,8 +670,7 @@ function rewriteRecentDesignInLocalPrefs(oldName, newNameOrNull) {
         const nextOpened = {};
         let openedChanged = false;
         for (const [k, ts] of Object.entries(parsed.recent_opened_at)) {
-          let mapped = canonicalizeDesignPath(k);
-          if (mapped === oldOpfs) mapped = newOpfs;
+          const mapped = mapPath(k);
           if (mapped !== k) openedChanged = true;
           if (typeof mapped !== "string") {
             openedChanged = true;
@@ -407,8 +694,7 @@ function rewriteRecentDesignInLocalPrefs(oldName, newNameOrNull) {
         const seen = new Set();
         let fChanged = false;
         for (const entry of parsed.recent_forgotten) {
-          let mapped = canonicalizeDesignPath(entry);
-          if (mapped === oldOpfs) mapped = newOpfs;
+          const mapped = mapPath(entry);
           if (mapped !== entry) fChanged = true;
           if (typeof mapped === "string" && !seen.has(mapped)) {
             seen.add(mapped);
@@ -435,13 +721,13 @@ function rewriteRecentDesignInLocalPrefs(oldName, newNameOrNull) {
   }
 }
 
-function collectLocalSyncedPrefs() {
+function collectLocalSyncedPrefs(options = { forServer: true }) {
   const items = {};
   for (const key of SYNCED_PREF_KEYS) {
     let val = safeGetItem(key);
     if (val !== null) {
       if (SOLIDCRAFT_PREFS_KEYS.has(key)) {
-        val = normalizeSolidcraftPrefsString(val);
+        val = normalizeSolidcraftPrefsString(val, options);
       }
       items[key] = val;
     }
@@ -458,7 +744,10 @@ function applyServerPrefs(prefs, emitStorageEvents) {
     const hasNew = Object.prototype.hasOwnProperty.call(items, key) && typeof items[key] === "string";
     let newVal = hasNew ? items[key] : null;
     if (newVal !== null && SOLIDCRAFT_PREFS_KEYS.has(key)) {
-      newVal = normalizeSolidcraftPrefsString(newVal);
+      newVal = normalizeSolidcraftPrefsString(newVal, { forServer: false });
+      if (oldVal !== null) {
+        newVal = mergeLocalSubfolderEntriesIntoPrefsString(newVal, oldVal);
+      }
     }
     if (oldVal === newVal) continue;
 
@@ -488,7 +777,7 @@ function applyServerPrefs(prefs, emitStorageEvents) {
 }
 
 async function pushPrefsToServer(keepalive = false) {
-  const items = collectLocalSyncedPrefs();
+  const items = collectLocalSyncedPrefs({ forServer: true });
   try {
     const res = await fetch(apiUrl("api/prefs"), {
       method: "PUT",
@@ -518,8 +807,54 @@ function schedulePrefsPush() {
   }, PREFS_DEBOUNCE_MS);
 }
 
-async function writeOpfsRaw(dirHandle, name, bytes) {
-  const fileHandle = await origGetFileHandle.call(dirHandle, name, { create: true });
+async function getOpfsDirHandle(rootDir, relDir, create) {
+  if (!relDir) return rootDir;
+  if (!origGetDirectoryHandle) {
+    throw new Error("OPFS subdirectory API unavailable");
+  }
+  let cur = rootDir;
+  for (const seg of relDir.split("/")) {
+    cur = await origGetDirectoryHandle.call(cur, seg, { create: Boolean(create) });
+  }
+  return cur;
+}
+
+async function getOpfsFileHandleRaw(rootDir, relPath, create) {
+  const { dir, base } = splitRelPath(relPath);
+  const parentDir = dir ? await getOpfsDirHandle(rootDir, dir, create) : rootDir;
+  return origGetFileHandle.call(parentDir, base, { create: Boolean(create) });
+}
+
+async function hasOpfsFileRaw(rootDir, relPath) {
+  try {
+    await getOpfsFileHandleRaw(rootDir, relPath, false);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function pruneEmptyOpfsParents(rootDir, relDir) {
+  let curRel = relDir;
+  while (curRel) {
+    const { dir: parentRel, base: dirSeg } = splitRelPath(curRel);
+    try {
+      const targetDir = await getOpfsDirHandle(rootDir, curRel, false);
+      const iter = origValues.call(targetDir);
+      const first = await iter.next();
+      if (first.done) {
+        const parentHandle = parentRel ? await getOpfsDirHandle(rootDir, parentRel, false) : rootDir;
+        await origRemoveEntry.call(parentHandle, dirSeg);
+        curRel = parentRel;
+        continue;
+      }
+    } catch {}
+    break;
+  }
+}
+
+async function writeOpfsRaw(rootDir, relPath, bytes) {
+  const fileHandle = await getOpfsFileHandleRaw(rootDir, relPath, true);
   const stream = await origCreateWritable.call(fileHandle);
   try {
     await stream.write(bytes);
@@ -534,20 +869,25 @@ async function writeOpfsRaw(dirHandle, name, bytes) {
   }
 }
 
-async function removeOpfsRaw(dirHandle, name) {
+async function removeOpfsRaw(rootDir, relPath) {
+  const { dir, base } = splitRelPath(relPath);
   try {
-    await origRemoveEntry.call(dirHandle, name);
+    const parentDir = dir ? await getOpfsDirHandle(rootDir, dir, false) : rootDir;
+    await origRemoveEntry.call(parentDir, base);
   } catch (err) {
     if (!err || err.name !== "NotFoundError") throw err;
   }
+  if (dir) {
+    await pruneEmptyOpfsParents(rootDir, dir);
+  }
 }
 
-async function uploadDesignBytes(name, bytes, baseSha) {
+async function uploadDesignBytes(relPath, bytes, baseSha) {
   const headers = { "Content-Type": "application/octet-stream" };
   if (baseSha) {
     headers["X-Base-SHA256"] = baseSha;
   }
-  const res = await fetch(apiUrl(`api/files/${encodeURIComponent(name)}`), {
+  const res = await fetch(apiUrl(`api/files/${encodeDesignApiPath(relPath)}`), {
     method: "PUT",
     headers,
     body: bytes,
@@ -563,12 +903,12 @@ async function uploadDesignBytes(name, bytes, baseSha) {
   return res.json();
 }
 
-async function fetchDesignBytes(name) {
-  const res = await fetch(apiUrl(`api/files/${encodeURIComponent(name)}`), {
+async function fetchDesignBytes(relPath) {
+  const res = await fetch(apiUrl(`api/files/${encodeDesignApiPath(relPath)}`), {
     cache: "no-store",
   });
   if (!res.ok) {
-    throw new Error(`GET ${name}: HTTP ${res.status}`);
+    throw new Error(`GET ${relPath}: HTTP ${res.status}`);
   }
   return new Uint8Array(await res.arrayBuffer());
 }
@@ -711,6 +1051,20 @@ async function fetchStateWithTimeout(timeoutMs) {
   }
 }
 
+function normalizePrefsItemsForCompare(items) {
+  const out = {};
+  if (!items || typeof items !== "object") return out;
+  for (const key of SYNCED_PREF_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(items, key) || typeof items[key] !== "string") continue;
+    let val = items[key];
+    if (SOLIDCRAFT_PREFS_KEYS.has(key)) {
+      val = normalizeSolidcraftPrefsString(val, { forServer: true });
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
 function prefsItemsEqual(a, b) {
   for (const key of SYNCED_PREF_KEYS) {
     const va = Object.prototype.hasOwnProperty.call(a, key) ? a[key] : null;
@@ -726,8 +1080,9 @@ async function reconcilePrefsOnConnect(serverPrefs, emitStorageEvents) {
     applyServerPrefs(serverPrefs, emitStorageEvents);
     return;
   }
-  const localItems = collectLocalSyncedPrefs();
-  const serverItems = serverPrefs.items && typeof serverPrefs.items === "object" ? serverPrefs.items : {};
+  const localItems = collectLocalSyncedPrefs({ forServer: true });
+  const rawServerItems = serverPrefs.items && typeof serverPrefs.items === "object" ? serverPrefs.items : {};
+  const serverItems = normalizePrefsItemsForCompare(rawServerItems);
   if (!prefsItemsEqual(localItems, serverItems) && (Object.keys(localItems).length > 0 || serverPrefs.revision > 0)) {
     await pushPrefsToServer(false);
   } else {
@@ -739,28 +1094,52 @@ async function reconcilePrefsOnConnect(serverPrefs, emitStorageEvents) {
 
 const ZERO_SHA256 = "0".repeat(64);
 
+async function scanLocalOpfsFiles(rootDir) {
+  const localFiles = new Map();
+  const localDirs = new Set();
+
+  async function walk(dirHandle, relPrefix, segDepth) {
+    const iter = origValues.call(dirHandle);
+    while (true) {
+      const step = await iter.next();
+      if (step.done) break;
+      const handle = step.value;
+      if (!handle) continue;
+      const relPath = relPrefix ? `${relPrefix}/${handle.name}` : handle.name;
+      if (utf8ByteLen(relPath) > MAX_PATH_BYTES) continue;
+
+      if (handle.kind === "directory") {
+        if (segDepth + 1 > MAX_DIR_SEGMENTS || !isValidDirSegment(handle.name)) {
+          continue;
+        }
+        localDirs.add(relPath);
+        await walk(handle, relPath, segDepth + 1);
+        continue;
+      }
+
+      if (handle.kind !== "file" || !isSyncableFileSegment(handle.name)) continue;
+      rootFileHandles.set(handle, relPath);
+      try {
+        const file = await handle.getFile();
+        const bytes = await file.arrayBuffer();
+        const sha = await sha256Hex(bytes);
+        localFiles.set(relPath, { handle, file, sha });
+      } catch (err) {
+        console.warn(`[solidcraft-sync] failed reading local OPFS file ${relPath}:`, err);
+      }
+    }
+  }
+
+  await walk(rootDir, "", 0);
+  return { localFiles, localDirs };
+}
+
 async function syncOpfsOnBootstrap(stateFiles) {
   const dir = await origGetDirectory.call(navigator.storage);
   rootDirs.add(dir);
 
   const manifest = loadManifest();
-  const localFiles = new Map();
-  const iter = origValues.call(dir);
-  while (true) {
-    const step = await iter.next();
-    if (step.done) break;
-    const handle = step.value;
-    if (handle.kind !== "file" || !isSyncableUserFile(handle.name)) continue;
-    rootFileHandles.set(handle, handle.name);
-    try {
-      const file = await handle.getFile();
-      const bytes = await file.arrayBuffer();
-      const sha = await sha256Hex(bytes);
-      localFiles.set(handle.name, { handle, sha });
-    } catch (err) {
-      console.warn(`[solidcraft-sync] failed reading local OPFS file ${handle.name}:`, err);
-    }
-  }
+  const { localFiles } = await scanLocalOpfsFiles(dir);
 
   serverShas.clear();
   const serverFileNames = new Set();
@@ -768,15 +1147,22 @@ async function syncOpfsOnBootstrap(stateFiles) {
   const pulledDeleted = [];
 
   for (const entry of stateFiles) {
-    if (!entry || !isSyncableUserFile(entry.name)) continue;
+    if (!entry || !isSyncableDesignPath(entry.name)) continue;
     serverFileNames.add(entry.name);
     if (isActivelyWriting(entry.name)) continue;
 
+    const isSubfolder = entry.name.includes("/");
     const local = localFiles.get(entry.name);
     const hasPrev = Object.prototype.hasOwnProperty.call(manifest, entry.name);
     const prevSha = hasPrev ? manifest[entry.name] : null;
 
     if (!local) {
+      if (isSubfolder) {
+        // Subfolder designs load on demand in the browser picker to avoid downloading
+        // large nested host directories at page boot.
+        serverShas.set(entry.name, entry.sha256);
+        continue;
+      }
       const bytes = await fetchDesignBytes(entry.name);
       await writeOpfsRaw(dir, entry.name, bytes);
       const actualSha = await sha256Hex(bytes);
@@ -861,7 +1247,7 @@ async function syncLocalStorageFilesOnBootstrap(stateFiles) {
     const k = origKey.call(ls, i);
     if (!k || !k.startsWith(LOCAL_FILE_PREFIX)) continue;
     const name = k.slice(LOCAL_FILE_PREFIX.length);
-    if (!isSyncableUserFile(name)) continue;
+    if (!isSyncableFileSegment(name)) continue;
     const raw = safeGetItem(k);
     if (raw === null) continue;
     const bytes = decodeLocalStorageFile(raw);
@@ -875,7 +1261,7 @@ async function syncLocalStorageFilesOnBootstrap(stateFiles) {
   const pulledDeleted = [];
 
   for (const entry of stateFiles) {
-    if (!entry || !isSyncableUserFile(entry.name)) continue;
+    if (!entry || entry.name.includes("/") || !isSyncableFileSegment(entry.name)) continue;
     serverNames.add(entry.name);
     if (isActivelyWriting(entry.name)) continue;
 
@@ -983,6 +1369,41 @@ async function bootstrapPrefsAndStartFileSync() {
   }
 }
 
+async function resolveOpfsHandlePath(handle) {
+  if (!handle || handle.kind !== "file") return null;
+  const cached = rootFileHandles.get(handle);
+  if (cached) return cached;
+  if (importFileHandles.has(handle) || !isSyncableFileSegment(handle.name)) return null;
+
+  if (filesSyncPromise) {
+    try {
+      await filesSyncPromise;
+    } catch {}
+  }
+
+  try {
+    const dir = await origGetDirectory.call(navigator.storage);
+    rootDirs.add(dir);
+    if (origResolve) {
+      const parts = await origResolve.call(dir, handle);
+      if (Array.isArray(parts) && parts.length > 0) {
+        const rel = parts.join("/");
+        if (isSyncableDesignPath(rel)) {
+          rootFileHandles.set(handle, rel);
+          return rel;
+        }
+        return null;
+      }
+    }
+    const cand = await origGetFileHandle.call(dir, handle.name, { create: false }).catch(() => null);
+    if (cand && typeof handle.isSameEntry === "function" && (await handle.isSameEntry(cand))) {
+      rootFileHandles.set(handle, handle.name);
+      return handle.name;
+    }
+  } catch {}
+  return null;
+}
+
 function wrapDirValuesIterator(iter) {
   return {
     [Symbol.asyncIterator]() {
@@ -990,7 +1411,7 @@ function wrapDirValuesIterator(iter) {
     },
     async next() {
       const step = await iter.next();
-      if (!step.done && step.value && step.value.kind === "file" && isSyncableUserFile(step.value.name)) {
+      if (!step.done && step.value && step.value.kind === "file" && isSyncableFileSegment(step.value.name)) {
         rootFileHandles.set(step.value, step.value.name);
       }
       return step;
@@ -1010,7 +1431,7 @@ function wrapDirEntriesIterator(iter) {
       const step = await iter.next();
       if (!step.done && Array.isArray(step.value) && step.value[1]) {
         const handle = step.value[1];
-        if (handle.kind === "file" && isSyncableUserFile(handle.name)) {
+        if (handle.kind === "file" && isSyncableFileSegment(handle.name)) {
           rootFileHandles.set(handle, handle.name);
         }
       }
@@ -1034,16 +1455,10 @@ function installHooks() {
           if (rootFileHandles.has(this) || importFileHandles.has(this) || rootDirs.has(this)) {
             return "granted";
           }
-          try {
-            if (this.kind === "file" && isSyncableUserFile(this.name)) {
-              const dir = await origGetDirectory.call(navigator.storage);
-              const cand = await origGetFileHandle.call(dir, this.name, { create: false }).catch(() => null);
-              if (cand && typeof this.isSameEntry === "function" && (await this.isSameEntry(cand))) {
-                rootFileHandles.set(this, this.name);
-                return "granted";
-              }
-            }
-          } catch {}
+          const resolved = await resolveOpfsHandlePath(this);
+          if (resolved) {
+            return "granted";
+          }
           return origPerm.call(this, desc);
         };
       }
@@ -1072,7 +1487,7 @@ function installHooks() {
 
     FileSystemDirectoryHandle.prototype.getFileHandle = async function getFileHandle(name, options) {
       const handle = await origGetFileHandle.call(this, name, options);
-      if (rootDirs.has(this) && isSyncableUserFile(handle.name)) {
+      if (rootDirs.has(this) && isSyncableFileSegment(handle.name)) {
         rootFileHandles.set(handle, handle.name);
       }
       return handle;
@@ -1102,8 +1517,8 @@ function installHooks() {
 
     FileSystemDirectoryHandle.prototype.removeEntry = async function removeEntry(name, options) {
       await origRemoveEntry.call(this, name, options);
-      if (rootDirs.has(this) && isSyncableUserFile(name)) {
-        const res = await fetch(apiUrl(`api/files/${encodeURIComponent(name)}`), {
+      if (rootDirs.has(this) && isSyncableFileSegment(name)) {
+        const res = await fetch(apiUrl(`api/files/${encodeDesignApiPath(name)}`), {
           method: "DELETE",
         });
         if (!res.ok) {
@@ -1117,22 +1532,11 @@ function installHooks() {
     };
 
     FileSystemFileHandle.prototype.createWritable = async function createWritable(options) {
-      let name = rootFileHandles.get(this);
-      if (!name && !importFileHandles.has(this) && isSyncableUserFile(this.name)) {
-        try {
-          const dir = await origGetDirectory.call(navigator.storage);
-          rootDirs.add(dir);
-          const cand = await origGetFileHandle.call(dir, this.name, { create: false }).catch(() => null);
-          if (cand && typeof this.isSameEntry === "function" && (await this.isSameEntry(cand))) {
-            name = this.name;
-            rootFileHandles.set(this, name);
-          }
-        } catch {}
-      }
+      const relPath = await resolveOpfsHandlePath(this);
       const stream = await origCreateWritable.call(this, options);
-      if (name) {
-        beginActiveWrite(name);
-        trackedStreams.set(stream, { handle: this, name });
+      if (relPath) {
+        beginActiveWrite(relPath);
+        trackedStreams.set(stream, { handle: this, name: relPath });
       }
       return stream;
     };
@@ -1155,13 +1559,14 @@ function installHooks() {
         const manifest = loadManifest();
         manifest[info.name] = reply.sha256;
         saveManifest(manifest);
+        activeBaseNameToRelPath.set(info.handle.name, info.name);
 
         const oldToReplace = pendingReplaceOldName.get(info.handle);
         if (oldToReplace) {
           pendingReplaceOldName.delete(info.handle);
-          if (oldToReplace !== info.name && isSyncableUserFile(oldToReplace)) {
+          if (oldToReplace !== info.name && isSyncableDesignPath(oldToReplace)) {
             try {
-              const delRes = await fetch(apiUrl(`api/files/${encodeURIComponent(oldToReplace)}`), {
+              const delRes = await fetch(apiUrl(`api/files/${encodeDesignApiPath(oldToReplace)}`), {
                 method: "DELETE",
               });
               if (delRes.ok) {
@@ -1192,7 +1597,7 @@ function installHooks() {
             console.warn("[solidcraft-sync] failed pulling conflict copy:", err);
           }
           showToast(
-            `Saved "${info.name}". Newer server changes from another device were preserved as "${reply.conflictCopy}" (reload to see it in Files).`,
+            `Saved "${info.name}". Newer server changes from another device were preserved as "${reply.conflictCopy}".`,
             12000
           );
         }
@@ -1223,6 +1628,9 @@ function installHooks() {
 
     const strVal = String(value);
     if (SYNCED_PREF_KEYS.includes(key)) {
+      if (SOLIDCRAFT_PREFS_KEYS.has(key)) {
+        trackDiskIdsFromPrefs(strVal);
+      }
       if (prev !== strVal) {
         schedulePrefsPush();
       }
@@ -1231,7 +1639,7 @@ function installHooks() {
 
     if (!hasOpfs && key.startsWith(LOCAL_FILE_PREFIX)) {
       const name = key.slice(LOCAL_FILE_PREFIX.length);
-      if (isSyncableUserFile(name) && prev !== strVal) {
+      if (isSyncableFileSegment(name) && prev !== strVal) {
         const bytes = decodeLocalStorageFile(strVal);
         const baseSha = serverShas.get(name) || "";
         beginActiveWrite(name);
@@ -1264,9 +1672,9 @@ function installHooks() {
 
     if (!hasOpfs && key.startsWith(LOCAL_FILE_PREFIX)) {
       const name = key.slice(LOCAL_FILE_PREFIX.length);
-      if (isSyncableUserFile(name) && prev !== null) {
+      if (isSyncableFileSegment(name) && prev !== null) {
         beginActiveWrite(name);
-        void fetch(apiUrl(`api/files/${encodeURIComponent(name)}`), { method: "DELETE" })
+        void fetch(apiUrl(`api/files/${encodeDesignApiPath(name)}`), { method: "DELETE" })
           .then(() => {
             serverShas.delete(name);
             const manifest = loadManifest();
@@ -1281,6 +1689,45 @@ function installHooks() {
 }
 
 const DESIGN_EXT_RE = /\.(sc|solidcraft|scprt|scasm|scdwg|scdwgt)$/i;
+
+function triggerLiveSubfolderOpen(targetName) {
+  const canvas = document.getElementById("solidcraft_canvas");
+  if (!canvas || typeof window.showOpenFilePicker !== "function") {
+    return false;
+  }
+  pendingAutoPickOpenRelPath = targetName;
+  if (pendingAutoPickTimer !== null) {
+    clearTimeout(pendingAutoPickTimer);
+  }
+  pendingAutoPickTimer = setTimeout(() => {
+    pendingAutoPickTimer = null;
+    if (pendingAutoPickOpenRelPath === targetName) {
+      pendingAutoPickOpenRelPath = null;
+      lastDialogDir = splitRelPath(targetName).dir;
+      showToast(`Press Ctrl+O and select "${targetName}" to open it.`, 8000);
+    }
+  }, 450);
+
+  try {
+    canvas.focus();
+  } catch {}
+  const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
+  for (const type of ["keydown", "keyup"]) {
+    canvas.dispatchEvent(
+      new KeyboardEvent(type, {
+        key: "o",
+        code: "KeyO",
+        keyCode: 79,
+        which: 79,
+        ctrlKey: !isMac,
+        metaKey: isMac,
+        bubbles: true,
+        cancelable: true,
+      })
+    );
+  }
+  return true;
+}
 
 let pollInFlight = false;
 async function checkForRemoteUpdates() {
@@ -1304,7 +1751,8 @@ async function checkForRemoteUpdates() {
     } else {
       const remoteMap = new Map();
       for (const entry of remoteFiles) {
-        if (entry && isSyncableUserFile(entry.name)) {
+        if (!entry) continue;
+        if (hasOpfs ? isSyncableDesignPath(entry.name) : !entry.name.includes("/") && isSyncableFileSegment(entry.name)) {
           remoteMap.set(entry.name, entry.sha256);
         }
       }
@@ -1318,6 +1766,13 @@ async function checkForRemoteUpdates() {
 
       for (const [name, sha] of remoteMap.entries()) {
         if (serverShas.get(name) === sha || isActivelyWriting(name)) {
+          continue;
+        }
+        const shouldPullNow =
+          !name.includes("/") || (dir && (Object.prototype.hasOwnProperty.call(manifest, name) || (await hasOpfsFileRaw(dir, name))));
+        if (!shouldPullNow) {
+          serverShas.set(name, sha);
+          updatedFiles.push(name);
           continue;
         }
         const bytes = await fetchDesignBytes(name);
@@ -1348,8 +1803,8 @@ async function checkForRemoteUpdates() {
         serverShas.delete(name);
         if (Object.prototype.hasOwnProperty.call(manifest, name)) {
           delete manifest[name];
+          manifestChanged = true;
         }
-        manifestChanged = true;
         deletedFiles.push(name);
       }
 
@@ -1369,6 +1824,11 @@ async function checkForRemoteUpdates() {
       showReloadBanner(`Updated on server: ${targetName}`, {
         openLabel: "Open",
         onOpen: ({ openBtn } = {}) => {
+          if (targetName.includes("/") && hasOpfs && window.isSecureContext) {
+            if (triggerLiveSubfolderOpen(targetName)) {
+              return true;
+            }
+          }
           let unloading = false;
           const markUnloading = () => {
             unloading = true;
@@ -1410,7 +1870,7 @@ function consumePendingOpenTarget() {
     if (val !== null) {
       window.sessionStorage.removeItem(PENDING_OPEN_SESSION_KEY);
     }
-    if (val && isSyncableUserFile(val) && DESIGN_EXT_RE.test(val)) {
+    if (val && isSyncableDesignPath(val) && DESIGN_EXT_RE.test(val)) {
       return val;
     }
   } catch {}
@@ -1440,6 +1900,11 @@ async function handlePendingOpenAfterBoot(targetName) {
         await app.request("ui.recover", { action: "later" });
       }
     } catch {}
+
+    if (targetName.includes("/")) {
+      triggerLiveSubfolderOpen(targetName);
+      return;
+    }
 
     const targetPath = `/opfs/${targetName}`;
     const openDeadline = Date.now() + 10000;
@@ -1586,47 +2051,132 @@ function formatMtime(ms) {
   }
 }
 
+function computeDirSet(files, serverDirs) {
+  const dirs = new Set();
+  const addAncestors = (relDir) => {
+    let cur = relDir;
+    while (cur) {
+      if (isValidDirPath(cur)) {
+        dirs.add(cur);
+      }
+      cur = splitRelPath(cur).dir;
+    }
+  };
+  if (Array.isArray(serverDirs)) {
+    for (const d of serverDirs) {
+      if (typeof d === "string" && isValidDirPath(d)) {
+        addAncestors(d);
+      }
+    }
+  }
+  if (Array.isArray(files)) {
+    for (const f of files) {
+      if (f && typeof f.name === "string" && f.name.includes("/")) {
+        addAncestors(splitRelPath(f.name).dir);
+      }
+    }
+  }
+  return Array.from(dirs).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()) || a.localeCompare(b));
+}
+
 async function fetchServerFileList() {
   try {
     const state = await fetchStateWithTimeout(4000);
     await reconcilePrefsOnConnect(state.prefs, true);
-    const files = Array.isArray(state.files) ? state.files.filter((f) => f && isSyncableUserFile(f.name)) : [];
-    return { files, offline: false };
+    const files = Array.isArray(state.files) ? state.files.filter((f) => f && isSyncableDesignPath(f.name)) : [];
+    const dirs = computeDirSet(files, Array.isArray(state.dirs) ? state.dirs : []);
+    return { files, dirs, offline: false };
   } catch {
     const fallback = [];
+    let dirs = [];
     if (hasOpfs) {
       try {
         const dir = await origGetDirectory.call(navigator.storage);
         rootDirs.add(dir);
-        const iter = origValues.call(dir);
-        while (true) {
-          const step = await iter.next();
-          if (step.done) break;
-          const h = step.value;
-          if (h.kind !== "file" || !isSyncableUserFile(h.name)) continue;
-          rootFileHandles.set(h, h.name);
-          const f = await h.getFile();
+        const { localFiles, localDirs } = await scanLocalOpfsFiles(dir);
+        for (const [relPath, info] of localFiles.entries()) {
           fallback.push({
-            name: h.name,
-            size: f.size,
-            sha256: serverShas.get(h.name) || "",
-            mtimeMs: f.lastModified || 0,
+            name: relPath,
+            size: info.file ? info.file.size : 0,
+            sha256: serverShas.get(relPath) || info.sha || "",
+            mtimeMs: info.file && info.file.lastModified ? info.file.lastModified : 0,
           });
         }
+        dirs = computeDirSet(fallback, Array.from(localDirs));
       } catch {}
     }
-    return { files: fallback, offline: true };
+    return { files: fallback, dirs, offline: true };
   }
 }
 
 function ensureUniqueServerName(candidate, existingSet) {
   if (!existingSet.has(candidate)) return candidate;
-  const { stem, ext } = splitFilename(candidate);
+  const { dir, base } = splitRelPath(candidate);
+  const { stem, ext } = splitFilename(base);
   for (let i = 2; i < 1000; i++) {
-    const next = `${stem} (${i})${ext}`;
+    const next = joinRelPath(dir, `${stem} (${i})${ext}`);
     if (!existingSet.has(next)) return next;
   }
-  return `${stem} (${Date.now()})${ext}`;
+  return joinRelPath(dir, `${stem} (${Date.now()})${ext}`);
+}
+
+function resolveDialogSavePath(currentDir, rawInput, defaultExt) {
+  let raw = String(rawInput || "").trim().replace(/\\/g, "/");
+  if (!raw) return "";
+  let baseDir = currentDir || "";
+  if (raw.startsWith("/")) {
+    baseDir = "";
+    raw = raw.replace(/^\/+/, "");
+  }
+  if (!raw || raw.endsWith("/")) return "";
+  const segs = raw.split("/").map((s) => s.trim());
+  if (segs.some((s) => s.length === 0)) return "";
+  const leaf = normalizeSaveFilename(segs[segs.length - 1], defaultExt);
+  if (!leaf) return "";
+  segs[segs.length - 1] = leaf;
+  return joinRelPath(baseDir, segs.join("/"));
+}
+
+function resolveDialogRenamePath(fromRelPath, rawInput) {
+  let raw = String(rawInput || "").trim().replace(/\\/g, "/");
+  if (!raw) return "";
+  const { dir: origDir, base: origBase } = splitRelPath(fromRelPath);
+  if (raw.startsWith("/")) {
+    raw = raw.replace(/^\/+/, "");
+    if (!raw || raw.endsWith("/")) return "";
+    const segs = raw.split("/").map((s) => s.trim());
+    if (segs.some((s) => s.length === 0)) return "";
+    const leaf = normalizeRenameFilename(segs[segs.length - 1], origBase);
+    if (!leaf) return "";
+    segs[segs.length - 1] = leaf;
+    return segs.join("/");
+  }
+  if (raw.includes("/")) {
+    if (raw.endsWith("/")) return "";
+    const segs = raw.split("/").map((s) => s.trim());
+    if (segs.some((s) => s.length === 0)) return "";
+    const leaf = normalizeRenameFilename(segs[segs.length - 1], origBase);
+    if (!leaf) return "";
+    segs[segs.length - 1] = leaf;
+    return joinRelPath(origDir, segs.join("/"));
+  }
+  const leaf = normalizeRenameFilename(raw, origBase);
+  return leaf ? joinRelPath(origDir, leaf) : "";
+}
+
+function normalizeMkdirInput(currentDir, rawInput) {
+  let raw = String(rawInput || "").trim().replace(/\\/g, "/");
+  if (!raw) return "";
+  let baseDir = currentDir || "";
+  if (raw.startsWith("/")) {
+    baseDir = "";
+    raw = raw.replace(/^\/+/, "");
+  }
+  raw = raw.replace(/\/+$/, "");
+  if (!raw) return "";
+  const segs = raw.split("/").map((s) => s.trim());
+  if (segs.some((s) => s.length === 0)) return "";
+  return joinRelPath(baseDir, segs.join("/"));
 }
 
 function sanitizeImportFilename(raw) {
@@ -1716,8 +2266,8 @@ function ensureFileDialogStyles() {
       font: 13px/1.4 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     }
     #solidcraft-file-dialog {
-      width: min(700px, 100%);
-      max-height: min(84vh, 660px);
+      width: min(720px, 100%);
+      max-height: min(86vh, 680px);
       display: flex;
       flex-direction: column;
       border-radius: 12px;
@@ -1819,6 +2369,72 @@ function ensureFileDialogStyles() {
       cursor: pointer;
       user-select: none;
     }
+    .sc-fd-nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 18px;
+      background: rgba(255, 255, 255, 0.03);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    :root[data-tone="light"] .sc-fd-nav {
+      background: rgba(0, 0, 0, 0.025);
+      border-bottom-color: rgba(0, 0, 0, 0.08);
+    }
+    .sc-fd-breadcrumbs {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 2px;
+      flex: 1;
+      min-width: 0;
+    }
+    .sc-fd-crumb {
+      border: none;
+      background: transparent;
+      color: inherit;
+      padding: 3px 6px;
+      border-radius: 5px;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      opacity: 0.82;
+      cursor: pointer;
+      max-width: 220px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .sc-fd-crumb:hover {
+      opacity: 1;
+      background: rgba(255, 255, 255, 0.09);
+    }
+    :root[data-tone="light"] .sc-fd-crumb:hover {
+      background: rgba(0, 0, 0, 0.06);
+    }
+    .sc-fd-crumb.sc-fd-crumb-active {
+      opacity: 1;
+      font-weight: 600;
+      background: rgba(59, 130, 246, 0.16);
+    }
+    .sc-fd-crumb-sep {
+      opacity: 0.45;
+      font-size: 12px;
+      user-select: none;
+      padding: 0 1px;
+    }
+    .sc-fd-mkdir-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 18px;
+      background: rgba(59, 130, 246, 0.08);
+      border-bottom: 1px solid rgba(59, 130, 246, 0.24);
+    }
+    .sc-fd-mkdir-bar[hidden] {
+      display: none !important;
+    }
     .sc-fd-alert {
       margin: 8px 18px 0;
       padding: 8px 12px;
@@ -1884,6 +2500,27 @@ function ensureFileDialogStyles() {
     }
     :root[data-tone="light"] .sc-fd-item.sc-fd-selected {
       background: rgba(37, 99, 235, 0.14);
+    }
+    .sc-fd-folder-icon {
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      background: rgba(245, 158, 11, 0.16);
+      color: #fbbf24;
+      font-size: 13px;
+    }
+    :root[data-tone="light"] .sc-fd-folder-icon {
+      background: rgba(217, 119, 6, 0.12);
+      color: #b45309;
+    }
+    .sc-fd-folder-chevron {
+      opacity: 0.55;
+      font-size: 15px;
+      padding: 0 4px;
     }
     .sc-fd-item-main {
       flex: 1;
@@ -1995,8 +2632,18 @@ function openServerFileDialog({ mode, options = {} }) {
   const rawSuggested = String(options.suggestedName || "").trim();
   const defaultExt = extractDefaultExt(options, rawSuggested);
   const initialSaveName = isSave
-    ? normalizeSaveFilename(rawSuggested || `Untitled${defaultExt}`, defaultExt)
+    ? normalizeSaveFilename(splitRelPath(rawSuggested).base || `Untitled${defaultExt}`, defaultExt)
     : "";
+
+  const activeKnownRel = isSave && rawSuggested ? activeBaseNameToRelPath.get(initialSaveName) : null;
+  let initialDir = "";
+  if (typeof options.initialDir === "string" && isValidDirPath(options.initialDir)) {
+    initialDir = options.initialDir;
+  } else if (activeKnownRel && splitRelPath(activeKnownRel).base === initialSaveName) {
+    initialDir = splitRelPath(activeKnownRel).dir;
+  } else if (lastDialogDir && isValidDirPath(lastDialogDir)) {
+    initialDir = lastDialogDir;
+  }
 
   return new Promise((resolve, reject) => {
     const prevFocus = document.activeElement;
@@ -2050,7 +2697,10 @@ function openServerFileDialog({ mode, options = {} }) {
     // State
     let closed = false;
     let allFiles = [];
+    let allDirs = [];
+    let dirSet = new Set();
     let existingMap = new Map();
+    let currentDir = initialDir;
     let offlineMode = false;
     let sortMode = "newest"; // "newest" | "name"
     let filterText = "";
@@ -2058,6 +2708,7 @@ function openServerFileDialog({ mode, options = {} }) {
     let confirmedOverwriteName = null;
     let editingRenameFrom = null;
     let pendingDeleteConfirm = null;
+    let showMkdirBar = false;
     let busy = false;
 
     // Header
@@ -2084,6 +2735,7 @@ function openServerFileDialog({ mode, options = {} }) {
     let filenameInput = null;
     let replaceRow = null;
     let replaceCheckbox = null;
+    let replaceText = null;
     if (isSave) {
       const saveSec = document.createElement("div");
       saveSec.className = "sc-fd-section";
@@ -2109,13 +2761,58 @@ function openServerFileDialog({ mode, options = {} }) {
       replaceCheckbox = document.createElement("input");
       replaceCheckbox.type = "checkbox";
       replaceCheckbox.id = "sc-dialog-replace-old";
-      const replaceText = document.createElement("span");
+      replaceText = document.createElement("span");
       replaceText.textContent = `Also remove old "${initialSaveName}" after saving (move/rename)`;
       replaceRow.append(replaceCheckbox, replaceText);
       saveSec.appendChild(replaceRow);
 
       panel.appendChild(saveSec);
     }
+
+    // Folder breadcrumb & + New Folder bar
+    const navBar = document.createElement("div");
+    navBar.className = "sc-fd-nav";
+    const breadcrumbsEl = document.createElement("div");
+    breadcrumbsEl.className = "sc-fd-breadcrumbs";
+    breadcrumbsEl.id = "sc-dialog-breadcrumbs";
+
+    const mkdirToggleBtn = document.createElement("button");
+    mkdirToggleBtn.type = "button";
+    mkdirToggleBtn.id = "sc-dialog-mkdir-btn";
+    mkdirToggleBtn.className = "sc-fd-btn sc-fd-btn-sm";
+    mkdirToggleBtn.textContent = "+ New Folder";
+
+    navBar.append(breadcrumbsEl, mkdirToggleBtn);
+    panel.appendChild(navBar);
+
+    // Inline New Folder creation bar
+    const mkdirRow = document.createElement("div");
+    mkdirRow.id = "sc-dialog-mkdir-row";
+    mkdirRow.className = "sc-fd-mkdir-bar";
+    mkdirRow.hidden = true;
+    const mkdirLabel = document.createElement("label");
+    mkdirLabel.className = "sc-fd-label";
+    mkdirLabel.htmlFor = "sc-dialog-mkdir-input";
+    mkdirLabel.textContent = "New folder";
+    const mkdirInput = document.createElement("input");
+    mkdirInput.id = "sc-dialog-mkdir-input";
+    mkdirInput.type = "text";
+    mkdirInput.className = "sc-fd-input";
+    mkdirInput.placeholder = "Folder name (or Subfolder/Nested)";
+    mkdirInput.autocomplete = "off";
+    mkdirInput.spellcheck = false;
+    const mkdirSubmitBtn = document.createElement("button");
+    mkdirSubmitBtn.type = "button";
+    mkdirSubmitBtn.id = "sc-dialog-mkdir-submit";
+    mkdirSubmitBtn.className = "sc-fd-btn sc-fd-btn-sm sc-fd-btn-primary";
+    mkdirSubmitBtn.textContent = "Create";
+    const mkdirCancelBtn = document.createElement("button");
+    mkdirCancelBtn.type = "button";
+    mkdirCancelBtn.id = "sc-dialog-mkdir-cancel";
+    mkdirCancelBtn.className = "sc-fd-btn sc-fd-btn-sm";
+    mkdirCancelBtn.textContent = "Cancel";
+    mkdirRow.append(mkdirLabel, mkdirInput, mkdirSubmitBtn, mkdirCancelBtn);
+    panel.appendChild(mkdirRow);
 
     // Alert box
     const alertEl = document.createElement("div");
@@ -2130,7 +2827,7 @@ function openServerFileDialog({ mode, options = {} }) {
     searchInput.id = "sc-dialog-search";
     searchInput.type = "text";
     searchInput.className = "sc-fd-input";
-    searchInput.placeholder = "Filter files…";
+    searchInput.placeholder = "Filter files & folders…";
     searchInput.autocomplete = "off";
     searchInput.spellcheck = false;
 
@@ -2201,25 +2898,89 @@ function openServerFileDialog({ mode, options = {} }) {
       alertEl.hidden = false;
     }
 
+    function getInitialReplaceRelPath() {
+      if (!isSave || !initialSaveName) return null;
+      if (activeKnownRel && existingMap.has(activeKnownRel)) return activeKnownRel;
+      const inCur = joinRelPath(currentDir, initialSaveName);
+      if (existingMap.has(inCur)) return inCur;
+      if (existingMap.has(initialSaveName)) return initialSaveName;
+      return null;
+    }
+
+    function renderBreadcrumbs() {
+      breadcrumbsEl.textContent = "";
+      subEl.textContent = currentDir ? `/data/designs/${currentDir}` : "/data/designs";
+
+      const makeCrumb = (label, dirPath, isActive) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "sc-fd-crumb";
+        if (isActive) btn.classList.add("sc-fd-crumb-active");
+        btn.dataset.dir = dirPath;
+        btn.textContent = label;
+        btn.title = dirPath ? `/data/designs/${dirPath}` : "/data/designs";
+        btn.addEventListener("click", () => {
+          navigateToDir(dirPath);
+        });
+        return btn;
+      };
+
+      breadcrumbsEl.appendChild(makeCrumb("/data/designs", "", currentDir === ""));
+      if (currentDir) {
+        const segs = currentDir.split("/");
+        let prefix = "";
+        for (let i = 0; i < segs.length; i++) {
+          const sep = document.createElement("span");
+          sep.className = "sc-fd-crumb-sep";
+          sep.textContent = "›";
+          breadcrumbsEl.appendChild(sep);
+          prefix = prefix ? `${prefix}/${segs[i]}` : segs[i];
+          breadcrumbsEl.appendChild(makeCrumb(segs[i], prefix, i === segs.length - 1));
+        }
+      }
+
+      mkdirToggleBtn.disabled = busy || offlineMode;
+      mkdirToggleBtn.title = offlineMode ? "Folder creation requires server connection" : "";
+    }
+
+    function navigateToDir(nextDir) {
+      if (busy) return;
+      currentDir = nextDir || "";
+      lastDialogDir = currentDir;
+      selectedName = null;
+      confirmedOverwriteName = null;
+      editingRenameFrom = null;
+      pendingDeleteConfirm = null;
+      showAlert("");
+      if (filterText.trim() !== "") {
+        searchInput.value = "";
+        filterText = "";
+      }
+      renderBreadcrumbs();
+      renderList();
+      updateSaveControls();
+      updateOpenControls();
+    }
+
     function updateSaveControls() {
       if (!isSave || !filenameInput) return;
-      const targetName = normalizeSaveFilename(filenameInput.value, defaultExt);
-      if (confirmedOverwriteName && targetName !== confirmedOverwriteName) {
+      const targetRelPath = resolveDialogSavePath(currentDir, filenameInput.value, defaultExt);
+      if (confirmedOverwriteName && targetRelPath !== confirmedOverwriteName) {
         confirmedOverwriteName = null;
         showAlert("");
       }
-      const isConfirm = Boolean(confirmedOverwriteName && targetName === confirmedOverwriteName);
+      const isConfirm = Boolean(confirmedOverwriteName && targetRelPath === confirmedOverwriteName);
       submitBtn.textContent = isConfirm ? "Overwrite" : "Save";
       submitBtn.classList.toggle("sc-fd-btn-danger", isConfirm);
       submitBtn.classList.toggle("sc-fd-btn-primary", !isConfirm);
-      submitBtn.disabled = busy || !targetName;
+      submitBtn.disabled = busy || !targetRelPath;
 
-      if (replaceRow && replaceCheckbox) {
-        const showReplace =
-          Boolean(initialSaveName) &&
-          existingMap.has(initialSaveName) &&
-          Boolean(targetName) &&
-          targetName !== initialSaveName;
+      if (replaceRow && replaceCheckbox && replaceText) {
+        const replaceRel = getInitialReplaceRelPath();
+        const showReplace = Boolean(replaceRel && targetRelPath && targetRelPath !== replaceRel);
+        if (showReplace) {
+          replaceText.textContent = `Also remove old "${replaceRel}" after saving (move/rename)`;
+        }
         replaceRow.hidden = !showReplace;
         if (!showReplace) {
           replaceCheckbox.checked = false;
@@ -2258,10 +3019,22 @@ function openServerFileDialog({ mode, options = {} }) {
 
     activeFileDialogCancel = abortDialog;
 
+    function closeMkdirBar() {
+      showMkdirBar = false;
+      mkdirRow.hidden = true;
+      mkdirInput.value = "";
+    }
+
     function onDocKeydown(ev) {
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
+        if (showMkdirBar) {
+          closeMkdirBar();
+          if (isSave && filenameInput) filenameInput.focus();
+          else searchInput.focus();
+          return;
+        }
         if (editingRenameFrom) {
           editingRenameFrom = null;
           renderList();
@@ -2277,13 +3050,57 @@ function openServerFileDialog({ mode, options = {} }) {
     }
     document.addEventListener("keydown", onDocKeydown, true);
 
-    async function performRename(fromName, rawNewName) {
-      const targetName = normalizeRenameFilename(rawNewName, fromName);
-      if (!targetName || !isSyncableUserFile(targetName)) {
-        showAlert("Enter a valid file name (no slashes, leading dot, or reserved suffixes).");
+    async function createNewFolder() {
+      if (busy || offlineMode) return;
+      const relDir = normalizeMkdirInput(currentDir, mkdirInput.value);
+      if (!relDir || !isValidDirPath(relDir)) {
+        showAlert("Enter a valid folder name (no leading dot, backslashes, or reserved names).");
         return;
       }
-      if (targetName === fromName) {
+      busy = true;
+      showAlert("");
+      renderBreadcrumbs();
+      updateSaveControls();
+      updateOpenControls();
+      try {
+        const res = await fetch(apiUrl("api/mkdir"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: relDir }),
+        });
+        if (!res.ok) {
+          const txt = await res.text().catch(() => "");
+          showAlert(`Could not create folder (${txt.trim() || `HTTP ${res.status}`}).`);
+          return;
+        }
+        const data = await res.json();
+        const createdDir = data && typeof data.path === "string" ? data.path : relDir;
+        closeMkdirBar();
+        currentDir = createdDir;
+        lastDialogDir = createdDir;
+        await reloadFileList();
+        if (isSave && filenameInput) {
+          filenameInput.focus();
+        } else {
+          searchInput.focus();
+        }
+      } catch (err) {
+        showAlert(`Could not create folder: ${err && err.message ? err.message : err}`);
+      } finally {
+        busy = false;
+        renderBreadcrumbs();
+        updateSaveControls();
+        updateOpenControls();
+      }
+    }
+
+    async function performRename(fromRelPath, rawNewName) {
+      const targetRelPath = resolveDialogRenamePath(fromRelPath, rawNewName);
+      if (!targetRelPath || !isSyncableDesignPath(targetRelPath)) {
+        showAlert("Enter a valid file name (no backslashes, leading dot, or reserved suffixes).");
+        return;
+      }
+      if (targetRelPath === fromRelPath) {
         editingRenameFrom = null;
         renderList();
         return;
@@ -2296,10 +3113,10 @@ function openServerFileDialog({ mode, options = {} }) {
         const res = await fetch(apiUrl("api/rename"), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ from: fromName, to: targetName, overwrite: false }),
+          body: JSON.stringify({ from: fromRelPath, to: targetRelPath, overwrite: false }),
         });
         if (res.status === 409) {
-          showAlert(`Cannot rename: "${targetName}" already exists.`);
+          showAlert(`Cannot rename: "${targetRelPath}" already exists.`);
           return;
         }
         if (!res.ok) {
@@ -2312,30 +3129,43 @@ function openServerFileDialog({ mode, options = {} }) {
         rootDirs.add(dir);
 
         let bytes = null;
+        let hadLocalOpfs = false;
         try {
-          const fh = await origGetFileHandle.call(dir, fromName, { create: false });
+          const fh = await getOpfsFileHandleRaw(dir, fromRelPath, false);
           const f = await fh.getFile();
           bytes = new Uint8Array(await f.arrayBuffer());
-        } catch {
-          bytes = await fetchDesignBytes(rn.to);
-        }
-        await writeOpfsRaw(dir, rn.to, bytes);
-        await removeOpfsRaw(dir, fromName);
+          hadLocalOpfs = true;
+        } catch {}
 
-        const actualSha = rn.sha256 || (await sha256Hex(bytes));
-        serverShas.delete(fromName);
-        serverShas.set(rn.to, actualSha);
         const manifest = loadManifest();
-        delete manifest[fromName];
-        manifest[rn.to] = actualSha;
+        let actualSha = rn.sha256 || "";
+        if (hadLocalOpfs && bytes) {
+          await writeOpfsRaw(dir, rn.to, bytes);
+          await removeOpfsRaw(dir, fromRelPath);
+          actualSha = actualSha || (await sha256Hex(bytes));
+          manifest[rn.to] = actualSha;
+        } else if (!rn.to.includes("/")) {
+          const pulled = await fetchDesignBytes(rn.to);
+          await writeOpfsRaw(dir, rn.to, pulled);
+          actualSha = actualSha || (await sha256Hex(pulled));
+          manifest[rn.to] = actualSha;
+        } else {
+          delete manifest[rn.to];
+        }
+        delete manifest[fromRelPath];
         saveManifest(manifest);
-        rewriteRecentDesignInLocalPrefs(fromName, rn.to);
 
-        if (selectedName === fromName) {
+        serverShas.delete(fromRelPath);
+        if (actualSha) {
+          serverShas.set(rn.to, actualSha);
+        }
+        rewriteRecentDesignInLocalPrefs(fromRelPath, rn.to);
+
+        if (selectedName === fromRelPath) {
           selectedName = rn.to;
         }
-        if (isSave && filenameInput && filenameInput.value.trim() === fromName) {
-          filenameInput.value = rn.to;
+        if (isSave && filenameInput && filenameInput.value.trim() === splitRelPath(fromRelPath).base) {
+          filenameInput.value = splitRelPath(rn.to).base;
         }
         editingRenameFrom = null;
         await reloadFileList();
@@ -2348,13 +3178,13 @@ function openServerFileDialog({ mode, options = {} }) {
       }
     }
 
-    async function performDelete(name) {
+    async function performDelete(relPath) {
       busy = true;
       showAlert("");
       updateSaveControls();
       updateOpenControls();
       try {
-        const res = await fetch(apiUrl(`api/files/${encodeURIComponent(name)}`), {
+        const res = await fetch(apiUrl(`api/files/${encodeDesignApiPath(relPath)}`), {
           method: "DELETE",
         });
         if (!res.ok) {
@@ -2364,14 +3194,14 @@ function openServerFileDialog({ mode, options = {} }) {
         }
         const dir = await origGetDirectory.call(navigator.storage);
         rootDirs.add(dir);
-        await removeOpfsRaw(dir, name);
-        serverShas.delete(name);
+        await removeOpfsRaw(dir, relPath);
+        serverShas.delete(relPath);
         const manifest = loadManifest();
-        delete manifest[name];
+        delete manifest[relPath];
         saveManifest(manifest);
-        rewriteRecentDesignInLocalPrefs(name, null);
+        rewriteRecentDesignInLocalPrefs(relPath, null);
 
-        if (selectedName === name) {
+        if (selectedName === relPath) {
           selectedName = null;
         }
         pendingDeleteConfirm = null;
@@ -2387,17 +3217,17 @@ function openServerFileDialog({ mode, options = {} }) {
 
     async function submitSave() {
       if (!isSave || !filenameInput || busy) return;
-      const finalName = normalizeSaveFilename(filenameInput.value, defaultExt);
-      if (!finalName || !isSyncableUserFile(finalName)) {
-        showAlert("Invalid file name. Avoid slashes, leading dots, and reserved extensions (.bak, .tmp, .crswap).");
+      const finalRelPath = resolveDialogSavePath(currentDir, filenameInput.value, defaultExt);
+      if (!finalRelPath || !isSyncableDesignPath(finalRelPath)) {
+        showAlert("Invalid file or folder path. Avoid backslashes, leading dots, and reserved extensions (.bak, .tmp, .crswap).");
         return;
       }
 
-      const existing = existingMap.get(finalName);
-      if (existing && confirmedOverwriteName !== finalName) {
-        confirmedOverwriteName = finalName;
+      const existing = existingMap.get(finalRelPath);
+      if (existing && confirmedOverwriteName !== finalRelPath) {
+        confirmedOverwriteName = finalRelPath;
         showAlert(
-          `"${finalName}" already exists on the server. Click Overwrite (or press Enter again) to replace it — the previous version is kept in server backups.`,
+          `"${finalRelPath}" already exists on the server. Click Overwrite (or press Enter again) to replace it — the previous version is kept in server backups.`,
           true
         );
         updateSaveControls();
@@ -2410,27 +3240,29 @@ function openServerFileDialog({ mode, options = {} }) {
       try {
         if (existing && existing.sha256) {
           // User explicitly confirmed overwriting this server revision, so align baseSha with server's current SHA.
-          serverShas.set(finalName, existing.sha256);
+          serverShas.set(finalRelPath, existing.sha256);
         }
         const dir = await origGetDirectory.call(navigator.storage);
         rootDirs.add(dir);
-        const handle = await origGetFileHandle.call(dir, finalName, { create: true });
-        rootFileHandles.set(handle, finalName);
-        if (replaceCheckbox && replaceCheckbox.checked && initialSaveName && initialSaveName !== finalName) {
-          pendingReplaceOldName.set(handle, initialSaveName);
+        const handle = await getOpfsFileHandleRaw(dir, finalRelPath, true);
+        rootFileHandles.set(handle, finalRelPath);
+        rememberPickedPath(handle.name, finalRelPath);
+        const replaceRel = getInitialReplaceRelPath();
+        if (replaceCheckbox && replaceCheckbox.checked && replaceRel && replaceRel !== finalRelPath) {
+          pendingReplaceOldName.set(handle, replaceRel);
         }
         cleanupAndFinish(() => resolve(handle));
       } catch (err) {
         busy = false;
-        showAlert(`Could not prepare "${finalName}": ${err && err.message ? err.message : err}`);
+        showAlert(`Could not prepare "${finalRelPath}": ${err && err.message ? err.message : err}`);
         updateSaveControls();
       }
     }
 
-    async function submitOpen(overrideName) {
+    async function submitOpen(overrideRelPath) {
       if (isSave || busy) return;
-      const name = overrideName || selectedName;
-      const entry = name ? existingMap.get(name) : null;
+      const relPath = overrideRelPath || selectedName;
+      const entry = relPath ? existingMap.get(relPath) : null;
       if (!entry) return;
 
       busy = true;
@@ -2442,7 +3274,7 @@ function openServerFileDialog({ mode, options = {} }) {
 
         let needDownload = true;
         try {
-          const existingHandle = await origGetFileHandle.call(dir, entry.name, { create: false });
+          const existingHandle = await getOpfsFileHandleRaw(dir, entry.name, false);
           const f = await existingHandle.getFile();
           const localBytes = await f.arrayBuffer();
           const localSha = await sha256Hex(localBytes);
@@ -2461,12 +3293,13 @@ function openServerFileDialog({ mode, options = {} }) {
           saveManifest(manifest);
         }
 
-        const handle = await origGetFileHandle.call(dir, entry.name, { create: false });
+        const handle = await getOpfsFileHandleRaw(dir, entry.name, false);
         rootFileHandles.set(handle, entry.name);
+        rememberPickedPath(handle.name, entry.name);
         cleanupAndFinish(() => resolve([handle]));
       } catch (err) {
         busy = false;
-        showAlert(`Could not open "${name}": ${err && err.message ? err.message : err}`);
+        showAlert(`Could not open "${relPath}": ${err && err.message ? err.message : err}`);
         updateOpenControls();
       }
     }
@@ -2484,17 +3317,19 @@ function openServerFileDialog({ mode, options = {} }) {
         const dir = await origGetDirectory.call(navigator.storage);
         rootDirs.add(dir);
         const safeName = sanitizeImportFilename(file.name);
+        const desiredRel = joinRelPath(currentDir, safeName);
 
-        if (isSyncableUserFile(safeName) && (DESIGN_EXT_RE.test(safeName) || safeName.toLowerCase().endsWith(".json"))) {
-          const targetName = ensureUniqueServerName(safeName, new Set(existingMap.keys()));
-          await writeOpfsRaw(dir, targetName, bytes);
-          const reply = await uploadDesignBytes(targetName, bytes, "");
-          serverShas.set(targetName, reply.sha256);
+        if (isSyncableDesignPath(desiredRel) && (DESIGN_EXT_RE.test(safeName) || safeName.toLowerCase().endsWith(".json"))) {
+          const targetRelPath = ensureUniqueServerName(desiredRel, new Set(existingMap.keys()));
+          await writeOpfsRaw(dir, targetRelPath, bytes);
+          const reply = await uploadDesignBytes(targetRelPath, bytes, "");
+          serverShas.set(targetRelPath, reply.sha256);
           const manifest = loadManifest();
-          manifest[targetName] = reply.sha256;
+          manifest[targetRelPath] = reply.sha256;
           saveManifest(manifest);
-          const handle = await origGetFileHandle.call(dir, targetName, { create: false });
-          rootFileHandles.set(handle, targetName);
+          const handle = await getOpfsFileHandleRaw(dir, targetRelPath, false);
+          rootFileHandles.set(handle, targetRelPath);
+          rememberPickedPath(handle.name, targetRelPath);
           cleanupAndFinish(() => resolve([handle]));
           return;
         }
@@ -2514,12 +3349,62 @@ function openServerFileDialog({ mode, options = {} }) {
       }
     }
 
-    function renderList() {
-      listEl.textContent = "";
-      const needle = filterText.trim().toLowerCase();
-      let visible = allFiles.filter((f) => !needle || f.name.toLowerCase().includes(needle));
-      visible.sort((a, b) => {
+    function summarizeFolderCounts(folderRelPath) {
+      const prefix = `${folderRelPath}/`;
+      let subFolders = 0;
+      let filesCount = 0;
+      for (const d of allDirs) {
+        if (d.startsWith(prefix)) subFolders++;
+      }
+      for (const f of allFiles) {
+        if (f.name.startsWith(prefix)) filesCount++;
+      }
+      const parts = [];
+      if (filesCount > 0) parts.push(`${filesCount} ${filesCount === 1 ? "file" : "files"}`);
+      if (subFolders > 0) parts.push(`${subFolders} ${subFolders === 1 ? "folder" : "folders"}`);
+      return parts.length > 0 ? parts.join(" · ") : "Empty folder";
+    }
+
+    function appendFolderRow(folderRelPath, labelText, metaText, isParentRow = false) {
+      const row = document.createElement("div");
+      row.className = "sc-fd-item sc-fd-folder";
+      if (isParentRow) {
+        row.classList.add("sc-fd-parent");
+      }
+      row.dataset.folder = folderRelPath;
+
+      const icon = document.createElement("span");
+      icon.className = "sc-fd-folder-icon";
+      icon.textContent = isParentRow ? "↩" : "📁";
+
+      const main = document.createElement("div");
+      main.className = "sc-fd-item-main";
+      const nameEl = document.createElement("div");
+      nameEl.className = "sc-fd-item-name";
+      nameEl.textContent = labelText;
+      const metaEl = document.createElement("div");
+      metaEl.className = "sc-fd-item-meta";
+      metaEl.textContent = metaText;
+      main.append(nameEl, metaEl);
+
+      const chevron = document.createElement("span");
+      chevron.className = "sc-fd-folder-chevron";
+      chevron.textContent = isParentRow ? "Up" : "›";
+
+      row.addEventListener("click", () => {
+        navigateToDir(folderRelPath);
+      });
+
+      row.append(icon, main, chevron);
+      listEl.appendChild(row);
+    }
+
+    function sortFilesList(list) {
+      list.sort((a, b) => {
         if (sortMode === "name") {
+          const ba = splitRelPath(a.name).base.toLowerCase();
+          const bb = splitRelPath(b.name).base.toLowerCase();
+          if (ba !== bb) return ba.localeCompare(bb);
           return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
         }
         if ((b.mtimeMs || 0) !== (a.mtimeMs || 0)) {
@@ -2527,23 +3412,60 @@ function openServerFileDialog({ mode, options = {} }) {
         }
         return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
       });
+    }
 
-      if (visible.length === 0) {
+    function renderList() {
+      listEl.textContent = "";
+      const needle = filterText.trim().toLowerCase();
+
+      let visibleFolders = [];
+      let visibleFiles = [];
+
+      if (needle) {
+        visibleFolders = allDirs.filter((d) => d.toLowerCase().includes(needle));
+        visibleFolders.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+        visibleFiles = allFiles.filter((f) => f.name.toLowerCase().includes(needle));
+        sortFilesList(visibleFiles);
+      } else {
+        visibleFolders = allDirs.filter((d) => splitRelPath(d).dir === currentDir);
+        visibleFolders.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+        visibleFiles = allFiles.filter((f) => splitRelPath(f.name).dir === currentDir);
+        sortFilesList(visibleFiles);
+
+        if (currentDir !== "") {
+          const parentRel = splitRelPath(currentDir).dir;
+          appendFolderRow(parentRel, "..", parentRel ? `Up to ${parentRel}` : "Up to /data/designs", true);
+        }
+      }
+
+      if (visibleFolders.length === 0 && visibleFiles.length === 0) {
         const empty = document.createElement("div");
         empty.className = "sc-fd-empty";
         empty.textContent = needle
-          ? `No server files match "${filterText.trim()}".`
+          ? `No server files or folders match "${filterText.trim()}".`
           : offlineMode
-            ? "Offline (showing cached OPFS files)."
-            : "No saved designs on the server yet.";
+            ? currentDir
+              ? `No cached files in "${currentDir}" offline.`
+              : "Offline (showing cached OPFS files)."
+            : currentDir
+              ? `Folder "${currentDir}" is empty.`
+              : "No saved designs on the server yet.";
         listEl.appendChild(empty);
         return;
       }
 
-      for (const entry of visible) {
+      for (const folderRelPath of visibleFolders) {
+        const label = needle ? folderRelPath : splitRelPath(folderRelPath).base;
+        const meta = summarizeFolderCounts(folderRelPath);
+        appendFolderRow(folderRelPath, label, meta, false);
+      }
+
+      for (const entry of visibleFiles) {
+        const { dir: fileDir, base: fileBase } = splitRelPath(entry.name);
         const row = document.createElement("div");
         row.className = "sc-fd-item";
         row.dataset.filename = entry.name;
+        row.dataset.basename = fileBase;
         const isSelected = !isSave && selectedName === entry.name;
         if (isSelected) {
           row.classList.add("sc-fd-selected");
@@ -2553,7 +3475,7 @@ function openServerFileDialog({ mode, options = {} }) {
           const renameInput = document.createElement("input");
           renameInput.type = "text";
           renameInput.className = "sc-fd-input sc-fd-rename-input";
-          renameInput.value = entry.name;
+          renameInput.value = fileBase;
           renameInput.autocomplete = "off";
           renameInput.spellcheck = false;
 
@@ -2591,7 +3513,7 @@ function openServerFileDialog({ mode, options = {} }) {
           setTimeout(() => {
             if (renameInput.isConnected) {
               renameInput.focus();
-              const stemLen = splitFilename(entry.name).stem.length;
+              const stemLen = splitFilename(fileBase).stem.length;
               renameInput.setSelectionRange(0, stemLen);
             }
           }, 0);
@@ -2602,11 +3524,12 @@ function openServerFileDialog({ mode, options = {} }) {
         main.className = "sc-fd-item-main";
         const nameEl = document.createElement("div");
         nameEl.className = "sc-fd-item-name";
-        nameEl.textContent = entry.name;
+        nameEl.textContent = fileBase;
         const metaEl = document.createElement("div");
         metaEl.className = "sc-fd-item-meta";
         const mtimeStr = formatMtime(entry.mtimeMs);
-        metaEl.textContent = mtimeStr ? `${formatBytes(entry.size)} · ${mtimeStr}` : formatBytes(entry.size);
+        const sizeTime = mtimeStr ? `${formatBytes(entry.size)} · ${mtimeStr}` : formatBytes(entry.size);
+        metaEl.textContent = needle && fileDir ? `${fileDir} · ${sizeTime}` : sizeTime;
         main.append(nameEl, metaEl);
 
         const actions = document.createElement("div");
@@ -2647,8 +3570,8 @@ function openServerFileDialog({ mode, options = {} }) {
           const dlLink = document.createElement("a");
           dlLink.className = "sc-fd-btn sc-fd-btn-sm sc-fd-row-download";
           dlLink.textContent = "Download";
-          dlLink.href = apiUrl(`api/files/${encodeURIComponent(entry.name)}`);
-          dlLink.setAttribute("download", entry.name);
+          dlLink.href = apiUrl(`api/files/${encodeDesignApiPath(entry.name)}`);
+          dlLink.setAttribute("download", fileBase);
           dlLink.addEventListener("click", (ev) => ev.stopPropagation());
 
           const deleteBtn = document.createElement("button");
@@ -2668,7 +3591,17 @@ function openServerFileDialog({ mode, options = {} }) {
         row.addEventListener("click", () => {
           pendingDeleteConfirm = null;
           if (isSave && filenameInput) {
-            filenameInput.value = entry.name;
+            if (fileDir !== currentDir) {
+              currentDir = fileDir;
+              lastDialogDir = fileDir;
+              if (filterText.trim() !== "") {
+                searchInput.value = "";
+                filterText = "";
+              }
+              renderBreadcrumbs();
+              renderList();
+            }
+            filenameInput.value = fileBase;
             confirmedOverwriteName = null;
             showAlert("");
             updateSaveControls();
@@ -2695,14 +3628,21 @@ function openServerFileDialog({ mode, options = {} }) {
     }
 
     async function reloadFileList() {
-      const { files, offline } = await fetchServerFileList();
+      const { files, dirs, offline } = await fetchServerFileList();
       if (closed) return;
       allFiles = files;
+      allDirs = dirs;
+      dirSet = new Set(dirs);
       offlineMode = offline;
       existingMap = new Map(files.map((f) => [f.name, f]));
+      if (currentDir && !dirSet.has(currentDir)) {
+        currentDir = "";
+        lastDialogDir = "";
+      }
       if (offline) {
         showAlert("Server unreachable — showing locally cached OPFS files.", true);
       }
+      renderBreadcrumbs();
       renderList();
       updateSaveControls();
       updateOpenControls();
@@ -2714,6 +3654,38 @@ function openServerFileDialog({ mode, options = {} }) {
     backdrop.addEventListener("click", (ev) => {
       if (ev.target === backdrop) {
         abortDialog();
+      }
+    });
+
+    mkdirToggleBtn.addEventListener("click", () => {
+      if (busy || offlineMode) return;
+      showMkdirBar = !showMkdirBar;
+      mkdirRow.hidden = !showMkdirBar;
+      if (showMkdirBar) {
+        mkdirInput.value = "";
+        mkdirInput.focus();
+      }
+    });
+
+    mkdirCancelBtn.addEventListener("click", () => {
+      closeMkdirBar();
+      if (isSave && filenameInput) filenameInput.focus();
+      else searchInput.focus();
+    });
+
+    mkdirSubmitBtn.addEventListener("click", () => {
+      void createNewFolder();
+    });
+
+    mkdirInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        void createNewFolder();
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        closeMkdirBar();
+        if (isSave && filenameInput) filenameInput.focus();
+        else searchInput.focus();
       }
     });
 
@@ -2768,6 +3740,7 @@ function openServerFileDialog({ mode, options = {} }) {
     }
 
     document.body.appendChild(backdrop);
+    renderBreadcrumbs();
     updateSaveControls();
     updateOpenControls();
 
@@ -2792,6 +3765,32 @@ async function showServerSaveFilePicker(options = {}) {
 async function showServerOpenFilePicker(options = {}) {
   if (prefsBootstrapPromise) await prefsBootstrapPromise;
   if (filesSyncPromise) await filesSyncPromise;
+  if (pendingAutoPickOpenRelPath) {
+    const targetRelPath = pendingAutoPickOpenRelPath;
+    pendingAutoPickOpenRelPath = null;
+    if (pendingAutoPickTimer !== null) {
+      clearTimeout(pendingAutoPickTimer);
+      pendingAutoPickTimer = null;
+    }
+    try {
+      const dir = await origGetDirectory.call(navigator.storage);
+      rootDirs.add(dir);
+      const bytes = await fetchDesignBytes(targetRelPath);
+      await writeOpfsRaw(dir, targetRelPath, bytes);
+      const actualSha = await sha256Hex(bytes);
+      serverShas.set(targetRelPath, actualSha);
+      const manifest = loadManifest();
+      manifest[targetRelPath] = actualSha;
+      saveManifest(manifest);
+      const handle = await getOpfsFileHandleRaw(dir, targetRelPath, false);
+      rootFileHandles.set(handle, targetRelPath);
+      rememberPickedPath(handle.name, targetRelPath);
+      return [handle];
+    } catch (err) {
+      console.warn(`[solidcraft-sync] auto-open for ${targetRelPath} failed, showing dialog:`, err);
+      lastDialogDir = splitRelPath(targetRelPath).dir;
+    }
+  }
   return openServerFileDialog({ mode: "open", options });
 }
 

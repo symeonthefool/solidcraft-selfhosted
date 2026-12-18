@@ -274,5 +274,28 @@ assert st == 200 and json.loads(rn1)["to"] == "McpSmokeRenamed.sc", (st, rn1)
 st, _, rn2 = req("POST", "/api/rename", json.dumps({"from": "McpSmokeRenamed.sc", "to": "McpSmokeBox.sc", "overwrite": False}).encode(), {"Content-Type": "application/json"})
 assert st == 200 and json.loads(rn2)["to"] == "McpSmokeBox.sc", (st, rn2)
 
-print("[smoke] All API and Remote MCP checks passed!")
+# 9. Subfolder API checks: POST /api/mkdir, PUT/GET/rename/delete in nested folders, and MCP subfolder save
+st, _, mk_raw = req("POST", "/api/mkdir", json.dumps({"path": "SubProject/RevA"}).encode(), {"Content-Type": "application/json"})
+assert st == 200 and json.loads(mk_raw)["path"] == "SubProject/RevA", (st, mk_raw)
+st, _, _ = req("PUT", "/api/files/SubProject/RevA/SubBracket.sc", b"sub-v1", {"Content-Type": "application/octet-stream"})
+assert st == 200, st
+st, _, sub_bytes = req("GET", "/api/files/SubProject/RevA/SubBracket.sc")
+assert st == 200 and sub_bytes == b"sub-v1", (st, sub_bytes)
+st, _, rn_sub = req("POST", "/api/rename", json.dumps({"from": "SubProject/RevA/SubBracket.sc", "to": "SubProject/RevB/SubBracket.sc", "overwrite": False}).encode(), {"Content-Type": "application/json"})
+assert st == 200 and json.loads(rn_sub)["to"] == "SubProject/RevB/SubBracket.sc", (st, rn_sub)
+st, _, state_sub_raw = req("GET", "/api/state")
+assert st == 200
+state_sub = json.loads(state_sub_raw)
+assert "SubProject/RevA" in state_sub.get("dirs", []) and "SubProject/RevB" in state_sub.get("dirs", []), state_sub.get("dirs")
+assert any(f["name"] == "SubProject/RevB/SubBracket.sc" for f in state_sub["files"]), state_sub["files"]
+
+# Verify MCP can save directly into a subfolder under /data/designs
+mcp_call(8, "execute", {"command": "file.save_as", "params": {"path": "SubProject/McpSubBox.sc"}})
+st, _, state_mcp_sub = req("GET", "/api/state")
+assert st == 200
+assert any(f["name"] == "SubProject/McpSubBox.sc" for f in json.loads(state_mcp_sub)["files"]), state_mcp_sub
+st, _, _ = req("DELETE", "/api/files/SubProject/RevB/SubBracket.sc")
+assert st == 200
+
+print("[smoke] All API, subfolder, and Remote MCP checks passed!")
 PY

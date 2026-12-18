@@ -12,7 +12,7 @@ mkdir -p "$DATA_DIR/designs" "$DATA_DIR/backups" "$MCP_HOME_DIR" "$MCP_CACHE_DIR
 chmod 700 "$MCP_RUNTIME_DIR"
 
 if [ "$(id -u)" = "0" ]; then
-    chown -R "$PUID:$PGID" "$DATA_DIR" "$MCP_HOME_DIR" "$MCP_CACHE_DIR" "$MCP_RUNTIME_DIR"
+    chown -Rh "$PUID:$PGID" "$DATA_DIR" "$MCP_HOME_DIR" "$MCP_CACHE_DIR" "$MCP_RUNTIME_DIR"
 
     GIDS="$PGID"
     add_gid() {

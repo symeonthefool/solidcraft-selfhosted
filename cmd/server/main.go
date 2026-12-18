@@ -44,6 +44,9 @@ const (
 	maxPrefsBytes     = 8 << 20
 	gzipMinBytes      = 1024
 	minMCPTokenLen    = 16
+	maxPathBytes      = 1024
+	maxPathSegments   = 16
+	maxDirSegments    = maxPathSegments - 1
 	mcpHomeDir        = "/tmp/solidcraft-home"
 	mcpCacheDir       = "/tmp/solidcraft-cache"
 	mcpRuntimeDir     = "/tmp/solidcraft-runtime"
@@ -51,10 +54,15 @@ const (
 
 var (
 	immutableAssetRe = regexp.MustCompile(`-[0-9a-f]{8,16}\.(js|css)$`)
+	backupSnapshotRe = regexp.MustCompile(`^\d{8}T\d{6}\.\d{3}Z_`)
 	reservedFiles    = map[string]bool{
 		"recovery.sc":         true,
 		"recovery.solidcraft": true,
 		"recovery.json":       true,
+	}
+	reservedDirs = map[string]bool{
+		"display-cache":   true,
+		"__local_imports": true,
 	}
 	allowedPrefKeys = map[string]bool{
 		"solidcraft.prefs":        true,
@@ -109,7 +117,12 @@ type PrefsState struct {
 
 type StateResponse struct {
 	Files []FileEntry `json:"files"`
+	Dirs  []string    `json:"dirs"`
 	Prefs PrefsState  `json:"prefs"`
+}
+
+type MkdirRequest struct {
+	Path string `json:"path"`
 }
 
 type PutFileResponse struct {
@@ -394,7 +407,12 @@ func (s *Server) loadPrefs() error {
 	return nil
 }
 
-func ValidateDesignName(name string) error {
+var (
+	errSymlinkOrNonRegular = errors.New("symlink or non-regular path not allowed")
+	errParentNotDir        = errors.New("parent path is not a directory")
+)
+
+func ValidateFileSegment(name string) error {
 	if name == "" || len(name) > 255 {
 		return errors.New("file name must be 1..255 bytes")
 	}
@@ -418,6 +436,70 @@ func ValidateDesignName(name string) error {
 	return nil
 }
 
+func ValidateDesignName(name string) error {
+	return ValidateFileSegment(name)
+}
+
+func ValidateDirSegment(name string) error {
+	if name == "" || len(name) > 255 {
+		return errors.New("folder name must be 1..255 bytes")
+	}
+	if name == "." || name == ".." || strings.HasPrefix(name, ".") {
+		return errors.New("invalid or hidden folder name")
+	}
+	if strings.ContainsAny(name, `/\`) {
+		return errors.New("folder name must not contain slashes")
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] < 0x20 || name[i] == 0x7f {
+			return errors.New("folder name contains control characters")
+		}
+	}
+	lower := strings.ToLower(name)
+	if reservedDirs[lower] || strings.HasPrefix(lower, "channel-") {
+		return errors.New("folder name is reserved by SolidCraft")
+	}
+	return nil
+}
+
+func ValidateDirPath(relDir string) error {
+	if relDir == "" || len(relDir) > maxPathBytes {
+		return errors.New("folder path must be 1..1024 bytes")
+	}
+	if strings.Contains(relDir, `\`) || strings.HasPrefix(relDir, "/") || strings.HasSuffix(relDir, "/") {
+		return errors.New("invalid folder path")
+	}
+	segs := strings.Split(relDir, "/")
+	if len(segs) == 0 || len(segs) > maxDirSegments {
+		return errors.New("folder depth exceeds limit")
+	}
+	for _, seg := range segs {
+		if err := ValidateDirSegment(seg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ValidateDesignPath(relPath string) error {
+	if relPath == "" || len(relPath) > maxPathBytes {
+		return errors.New("design path must be 1..1024 bytes")
+	}
+	if strings.Contains(relPath, `\`) || strings.HasPrefix(relPath, "/") || strings.HasSuffix(relPath, "/") {
+		return errors.New("invalid design path")
+	}
+	segs := strings.Split(relPath, "/")
+	if len(segs) == 0 || len(segs) > maxPathSegments {
+		return errors.New("design path depth exceeds limit")
+	}
+	for i := 0; i < len(segs)-1; i++ {
+		if err := ValidateDirSegment(segs[i]); err != nil {
+			return err
+		}
+	}
+	return ValidateFileSegment(segs[len(segs)-1])
+}
+
 func ValidateBackupFileName(name string) error {
 	if name == "" || len(name) > 255 || name == "." || name == ".." || strings.HasPrefix(name, ".") {
 		return errors.New("invalid backup file name")
@@ -433,26 +515,114 @@ func ValidateBackupFileName(name string) error {
 	return nil
 }
 
-// extractRawTail checks both the raw escaped URL tail and decoded string so that encoded
-// slashes (%2F / %5C) or traversal sequences are rejected with 400 Bad Request.
-func extractSingleSegment(r *http.Request, prefix string) (string, error) {
+// extractRelDesignPath decodes multi-segment relative paths under prefix while checking both raw
+// escaped segments and decoded segments so encoded slashes (%2F / %5C) or traversal fail with 400.
+func extractRelDesignPath(r *http.Request, prefix string) (string, error) {
 	escapedPath := r.URL.EscapedPath()
 	if !strings.HasPrefix(escapedPath, prefix) {
 		return "", errors.New("invalid path prefix")
 	}
 	rawTail := strings.TrimPrefix(escapedPath, prefix)
-	if rawTail == "" || strings.Contains(rawTail, "/") {
-		return "", errors.New("invalid path segment")
+	if rawTail == "" || strings.HasPrefix(rawTail, "/") || strings.HasSuffix(rawTail, "/") {
+		return "", errors.New("invalid design path")
 	}
-	lowerTail := strings.ToLower(rawTail)
-	if strings.Contains(lowerTail, "%2f") || strings.Contains(lowerTail, "%5c") {
-		return "", errors.New("encoded slash not allowed")
+	rawSegs := strings.Split(rawTail, "/")
+	decodedSegs := make([]string, 0, len(rawSegs))
+	for _, seg := range rawSegs {
+		if seg == "" {
+			return "", errors.New("empty path segment")
+		}
+		lowerSeg := strings.ToLower(seg)
+		if strings.Contains(lowerSeg, "%2f") || strings.Contains(lowerSeg, "%5c") {
+			return "", errors.New("encoded slash not allowed")
+		}
+		dec, err := url.PathUnescape(seg)
+		if err != nil {
+			return "", err
+		}
+		if strings.ContainsAny(dec, `/\`) {
+			return "", errors.New("slash not allowed in path segment")
+		}
+		decodedSegs = append(decodedSegs, dec)
 	}
-	decoded, err := url.PathUnescape(rawTail)
-	if err != nil {
+	relPath := strings.Join(decodedSegs, "/")
+	if err := ValidateDesignPath(relPath); err != nil {
 		return "", err
 	}
-	return decoded, nil
+	return relPath, nil
+}
+
+func resolveSafeDirPath(rootDir, relDir string, create bool) (string, error) {
+	if relDir == "" {
+		return rootDir, nil
+	}
+	if err := ValidateDirPath(relDir); err != nil {
+		return "", err
+	}
+	cur := rootDir
+	for _, seg := range strings.Split(relDir, "/") {
+		cur = filepath.Join(cur, seg)
+		info, err := os.Lstat(cur)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", errSymlinkOrNonRegular
+			}
+			if !info.Mode().IsDir() {
+				return "", errParentNotDir
+			}
+			continue
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			if !create {
+				return "", os.ErrNotExist
+			}
+			if mkErr := os.Mkdir(cur, 0o755); mkErr != nil {
+				if errors.Is(mkErr, os.ErrExist) {
+					info2, err2 := os.Lstat(cur)
+					if err2 != nil {
+						return "", err2
+					}
+					if info2.Mode()&os.ModeSymlink != 0 {
+						return "", errSymlinkOrNonRegular
+					}
+					if !info2.Mode().IsDir() {
+						return "", errParentNotDir
+					}
+					continue
+				}
+				return "", mkErr
+			}
+			continue
+		}
+		return "", err
+	}
+	return cur, nil
+}
+
+func resolveSafeDesignPath(rootDir, relPath string, createParents bool) (string, error) {
+	if err := ValidateDesignPath(relPath); err != nil {
+		return "", err
+	}
+	parentRel := path.Dir(relPath)
+	baseName := path.Base(relPath)
+	parentFull := rootDir
+	if parentRel != "." && parentRel != "" {
+		var err error
+		parentFull, err = resolveSafeDirPath(rootDir, parentRel, createParents)
+		if err != nil {
+			return "", err
+		}
+	}
+	fullPath := filepath.Join(parentFull, baseName)
+	info, err := os.Lstat(fullPath)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", errSymlinkOrNonRegular
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	return fullPath, nil
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -496,25 +666,28 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		}
 
 	case strings.HasPrefix(p, "/api/files/"):
-		name, err := extractSingleSegment(r, "/api/files/")
+		relPath, err := extractRelDesignPath(r, "/api/files/")
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		if err := ValidateDesignName(name); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		switch r.Method {
 		case http.MethodGet, http.MethodHead:
-			s.handleGetFile(w, r, name)
+			s.handleGetFile(w, r, relPath)
 		case http.MethodPut:
-			s.handlePutFile(w, r, name)
+			s.handlePutFile(w, r, relPath)
 		case http.MethodDelete:
-			s.handleDeleteFile(w, r, name)
+			s.handleDeleteFile(w, r, relPath)
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
+
+	case p == "/api/mkdir":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleMkdir(w, r)
 
 	case p == "/api/rename":
 		if r.Method != http.MethodPost {
@@ -557,7 +730,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
-	files, err := s.listFiles()
+	files, dirs, err := s.listFilesAndDirs()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -571,53 +744,152 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, StateResponse{
 		Files: files,
+		Dirs:  dirs,
 		Prefs: prefs,
 	})
 }
 
+func (s *Server) handleMkdir(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "mkdir payload too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	var req MkdirRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		http.Error(w, "invalid mkdir JSON", http.StatusBadRequest)
+		return
+	}
+	req.Path = strings.TrimSpace(req.Path)
+	if err := ValidateDirPath(req.Path); err != nil {
+		http.Error(w, fmt.Sprintf("invalid folder path: %v", err), http.StatusBadRequest)
+		return
+	}
+
+	s.fileMu.Lock()
+	defer s.fileMu.Unlock()
+
+	if _, err := resolveSafeDirPath(s.designsDir, req.Path, true); err != nil {
+		if errors.Is(err, errParentNotDir) {
+			http.Error(w, "a file with that name already exists in path", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, errSymlinkOrNonRegular) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{"path": req.Path})
+}
+
 func (s *Server) listFiles() ([]FileEntry, error) {
+	files, _, err := s.listFilesAndDirs()
+	return files, err
+}
+
+func (s *Server) listFilesAndDirs() ([]FileEntry, []string, error) {
 	s.fileMu.RLock()
 	defer s.fileMu.RUnlock()
 
-	dirEntries, err := os.ReadDir(s.designsDir)
-	if err != nil {
-		return nil, err
-	}
-	files := make([]FileEntry, 0, len(dirEntries))
-	for _, de := range dirEntries {
-		name := de.Name()
-		if err := ValidateDesignName(name); err != nil {
-			continue
-		}
-		fullPath := filepath.Join(s.designsDir, name)
-		info, err := os.Lstat(fullPath)
+	files := make([]FileEntry, 0)
+	dirs := make([]string, 0)
+
+	var walk func(curFull, curRel string, segDepth int) error
+	walk = func(curFull, curRel string, segDepth int) error {
+		entries, err := os.ReadDir(curFull)
 		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				log.Printf("[files] skipping unreadable entry %q: %v", name, err)
+			return err
+		}
+		for _, de := range entries {
+			name := de.Name()
+			fullPath := filepath.Join(curFull, name)
+			info, err := os.Lstat(fullPath)
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					log.Printf("[files] skipping unreadable entry %q: %v", path.Join(curRel, name), err)
+				}
+				continue
 			}
-			continue
-		}
-		if !info.Mode().IsRegular() {
-			continue
-		}
-		sha, err := s.fileSha(name, fullPath, info)
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				log.Printf("[files] skipping file %q: %v", name, err)
+			if info.Mode()&os.ModeSymlink != 0 {
+				continue
 			}
-			continue
+			relPath := name
+			if curRel != "" {
+				relPath = curRel + "/" + name
+			}
+			if info.Mode().IsDir() {
+				if segDepth+1 > maxDirSegments {
+					continue
+				}
+				if err := ValidateDirSegment(name); err != nil {
+					continue
+				}
+				if len(relPath) > maxPathBytes {
+					continue
+				}
+				dirs = append(dirs, relPath)
+				if err := walk(fullPath, relPath, segDepth+1); err != nil {
+					if !errors.Is(err, os.ErrNotExist) {
+						log.Printf("[files] skipping unreadable dir %q: %v", relPath, err)
+					}
+				}
+				continue
+			}
+			if !info.Mode().IsRegular() {
+				continue
+			}
+			if err := ValidateFileSegment(name); err != nil {
+				continue
+			}
+			if len(relPath) > maxPathBytes {
+				continue
+			}
+			sha, err := s.fileSha(relPath, fullPath, info)
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					log.Printf("[files] skipping file %q: %v", relPath, err)
+				}
+				continue
+			}
+			files = append(files, FileEntry{
+				Name:    relPath,
+				Size:    info.Size(),
+				Sha256:  sha,
+				MtimeMs: info.ModTime().UnixMilli(),
+			})
 		}
-		files = append(files, FileEntry{
-			Name:    name,
-			Size:    info.Size(),
-			Sha256:  sha,
-			MtimeMs: info.ModTime().UnixMilli(),
-		})
+		return nil
 	}
+
+	if err := walk(s.designsDir, "", 0); err != nil {
+		return nil, nil, err
+	}
+
 	sort.Slice(files, func(i, j int) bool {
-		return strings.ToLower(files[i].Name) < strings.ToLower(files[j].Name)
+		li, lj := strings.ToLower(files[i].Name), strings.ToLower(files[j].Name)
+		if li == lj {
+			return files[i].Name < files[j].Name
+		}
+		return li < lj
 	})
-	return files, nil
+	sort.Slice(dirs, func(i, j int) bool {
+		li, lj := strings.ToLower(dirs[i]), strings.ToLower(dirs[j])
+		if li == lj {
+			return dirs[i] < dirs[j]
+		}
+		return li < lj
+	})
+	return files, dirs, nil
 }
 
 func (s *Server) fileSha(name, fullPath string, info os.FileInfo) (string, error) {
@@ -657,7 +929,17 @@ func (s *Server) deleteCachedSha(name string) {
 
 func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request, name string) {
 	s.fileMu.RLock()
-	fullPath := filepath.Join(s.designsDir, name)
+	fullPath, err := resolveSafeDesignPath(s.designsDir, name, false)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, errSymlinkOrNonRegular) || errors.Is(err, errParentNotDir) {
+		s.fileMu.RUnlock()
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		s.fileMu.RUnlock()
+		http.Error(w, "cannot read design", http.StatusInternalServerError)
+		return
+	}
 	info, err := os.Lstat(fullPath)
 	if errors.Is(err, os.ErrNotExist) || (err == nil && !info.Mode().IsRegular()) {
 		s.fileMu.RUnlock()
@@ -701,7 +983,7 @@ func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request, name stri
 		}
 	}
 
-	http.ServeContent(w, r, name, info.ModTime(), f)
+	http.ServeContent(w, r, path.Base(name), info.ModTime(), f)
 }
 
 func (s *Server) handlePutFile(w http.ResponseWriter, r *http.Request, name string) {
@@ -747,11 +1029,26 @@ func (s *Server) handlePutFile(w http.ResponseWriter, r *http.Request, name stri
 	s.fileMu.Lock()
 	defer s.fileMu.Unlock()
 
-	targetPath := filepath.Join(s.designsDir, name)
-	oldInfo, statErr := os.Stat(targetPath)
+	targetPath, err := resolveSafeDesignPath(s.designsDir, name, true)
+	if err != nil {
+		switch {
+		case errors.Is(err, errSymlinkOrNonRegular):
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		case errors.Is(err, errParentNotDir):
+			http.Error(w, err.Error(), http.StatusConflict)
+		default:
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
+		return
+	}
+	oldInfo, statErr := os.Lstat(targetPath)
 	conflictCopy := ""
 
-	if statErr == nil && !oldInfo.IsDir() {
+	if statErr == nil {
+		if !oldInfo.Mode().IsRegular() {
+			http.Error(w, "target path is not a regular file", http.StatusConflict)
+			return
+		}
 		oldSha, err := s.fileSha(name, targetPath, oldInfo)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -785,18 +1082,26 @@ func (s *Server) handlePutFile(w http.ResponseWriter, r *http.Request, name stri
 			}
 			conflictCopy = conflictName
 		}
-	} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+	} else if !errors.Is(statErr, os.ErrNotExist) {
 		http.Error(w, statErr.Error(), http.StatusInternalServerError)
 		return
 	}
 
 	if err := os.Rename(tmpPath, targetPath); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+		if errors.Is(err, syscall.EXDEV) {
+			if copyErr := copyFileAtomic(tmpPath, targetPath); copyErr != nil {
+				http.Error(w, copyErr.Error(), http.StatusInternalServerError)
+				return
+			}
+			_ = os.Remove(tmpPath)
+		} else {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 	}
 	cleanupTmp = false
 
-	newInfo, err := os.Stat(targetPath)
+	newInfo, err := os.Lstat(targetPath)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -817,8 +1122,22 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request, name s
 	s.fileMu.Lock()
 	defer s.fileMu.Unlock()
 
-	targetPath := filepath.Join(s.designsDir, name)
-	oldInfo, err := os.Stat(targetPath)
+	targetPath, err := resolveSafeDesignPath(s.designsDir, name, false)
+	if errors.Is(err, os.ErrNotExist) {
+		s.deleteCachedSha(name)
+		writeJSON(w, http.StatusOK, map[string]bool{"deleted": false})
+		return
+	}
+	if errors.Is(err, errSymlinkOrNonRegular) || errors.Is(err, errParentNotDir) {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	oldInfo, err := os.Lstat(targetPath)
 	if errors.Is(err, os.ErrNotExist) {
 		s.deleteCachedSha(name)
 		writeJSON(w, http.StatusOK, map[string]bool{"deleted": false})
@@ -826,6 +1145,10 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request, name s
 	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !oldInfo.Mode().IsRegular() {
+		http.Error(w, "target path is not a regular file", http.StatusBadRequest)
 		return
 	}
 
@@ -867,11 +1190,11 @@ func (s *Server) handleRenameFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid rename JSON", http.StatusBadRequest)
 		return
 	}
-	if err := ValidateDesignName(req.From); err != nil {
+	if err := ValidateDesignPath(req.From); err != nil {
 		http.Error(w, fmt.Sprintf("invalid source name: %v", err), http.StatusBadRequest)
 		return
 	}
-	if err := ValidateDesignName(req.To); err != nil {
+	if err := ValidateDesignPath(req.To); err != nil {
 		http.Error(w, fmt.Sprintf("invalid target name: %v", err), http.StatusBadRequest)
 		return
 	}
@@ -879,7 +1202,20 @@ func (s *Server) handleRenameFile(w http.ResponseWriter, r *http.Request) {
 	s.fileMu.Lock()
 	defer s.fileMu.Unlock()
 
-	fromPath := filepath.Join(s.designsDir, req.From)
+	fromPath, err := resolveSafeDesignPath(s.designsDir, req.From, false)
+	if errors.Is(err, os.ErrNotExist) {
+		http.NotFound(w, r)
+		return
+	}
+	if errors.Is(err, errSymlinkOrNonRegular) || errors.Is(err, errParentNotDir) {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
 	fromInfo, err := os.Lstat(fromPath)
 	if errors.Is(err, os.ErrNotExist) || (err == nil && !fromInfo.Mode().IsRegular()) {
 		http.NotFound(w, r)
@@ -907,7 +1243,19 @@ func (s *Server) handleRenameFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	toPath := filepath.Join(s.designsDir, req.To)
+	toPath, err := resolveSafeDesignPath(s.designsDir, req.To, true)
+	if err != nil {
+		switch {
+		case errors.Is(err, errSymlinkOrNonRegular):
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		case errors.Is(err, errParentNotDir):
+			http.Error(w, err.Error(), http.StatusConflict)
+		default:
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
+		return
+	}
+
 	toInfo, toErr := os.Lstat(toPath)
 	now := time.Now().UTC()
 	if toErr == nil {
@@ -943,8 +1291,19 @@ func (s *Server) handleRenameFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := os.Rename(fromPath, toPath); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+		if errors.Is(err, syscall.EXDEV) {
+			if copyErr := copyFileAtomic(fromPath, toPath); copyErr != nil {
+				http.Error(w, copyErr.Error(), http.StatusInternalServerError)
+				return
+			}
+			if rmErr := os.Remove(fromPath); rmErr != nil {
+				http.Error(w, rmErr.Error(), http.StatusInternalServerError)
+				return
+			}
+		} else {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 	}
 
 	newInfo, err := os.Lstat(toPath)
@@ -967,8 +1326,9 @@ func (s *Server) handleRenameFile(w http.ResponseWriter, r *http.Request) {
 const maxFilenameBytes = 255
 
 func safeDesignExt(designName string) string {
-	ext := filepath.Ext(designName)
-	if len(ext) > 32 || ext == designName {
+	base := path.Base(designName)
+	ext := filepath.Ext(base)
+	if len(ext) > 32 || ext == base {
 		return ""
 	}
 	return ext
@@ -992,9 +1352,59 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 	return s
 }
 
+func resolveSafeBackupDir(backupsRoot, relDesignPath string, create bool) (string, error) {
+	if err := ValidateDesignPath(relDesignPath); err != nil {
+		return "", err
+	}
+	parentRel := path.Dir(relDesignPath)
+	baseName := path.Base(relDesignPath)
+	parentFull := backupsRoot
+	if parentRel != "." && parentRel != "" {
+		var err error
+		parentFull, err = resolveSafeDirPath(backupsRoot, parentRel, create)
+		if err != nil {
+			return "", err
+		}
+	}
+	dir := filepath.Join(parentFull, baseName)
+	info, err := os.Lstat(dir)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", errSymlinkOrNonRegular
+		}
+		if !info.Mode().IsDir() {
+			return "", errParentNotDir
+		}
+		return dir, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		if !create {
+			return "", os.ErrNotExist
+		}
+		if mkErr := os.Mkdir(dir, 0o755); mkErr != nil {
+			if errors.Is(mkErr, os.ErrExist) {
+				info2, err2 := os.Lstat(dir)
+				if err2 != nil {
+					return "", err2
+				}
+				if info2.Mode()&os.ModeSymlink != 0 {
+					return "", errSymlinkOrNonRegular
+				}
+				if !info2.Mode().IsDir() {
+					return "", errParentNotDir
+				}
+				return dir, nil
+			}
+			return "", mkErr
+		}
+		return dir, nil
+	}
+	return "", err
+}
+
 func (s *Server) createBackupLocked(designName, srcPath, reason, oldSha string, now time.Time) error {
-	dir := filepath.Join(s.backupsDir, designName)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	dir, err := resolveSafeBackupDir(s.backupsDir, designName, true)
+	if err != nil {
 		return err
 	}
 
@@ -1068,10 +1478,20 @@ func pruneBackupsDir(dir string, keep int) error {
 }
 
 func (s *Server) createConflictCopyLocked(designName, srcPath, oldSha string, now time.Time) (string, error) {
-	ext := safeDesignExt(designName)
-	stem := strings.TrimSuffix(designName, ext)
+	parentDir := path.Dir(designName)
+	baseName := path.Base(designName)
+	ext := safeDesignExt(baseName)
+	stem := strings.TrimSuffix(baseName, ext)
 	stamp := now.Format("2006-01-02 15-04-05")
 
+	maxBaseBytes := maxFilenameBytes
+	if parentDir != "." && parentDir != "" {
+		if avail := maxPathBytes - len(parentDir) - 1; avail < maxBaseBytes {
+			maxBaseBytes = avail
+		}
+	}
+
+	dstDir := filepath.Dir(srcPath)
 	for seq := 1; seq < 10000; seq++ {
 		var suffix string
 		if seq == 1 {
@@ -1079,20 +1499,24 @@ func (s *Server) createConflictCopyLocked(designName, srcPath, oldSha string, no
 		} else {
 			suffix = fmt.Sprintf(" (conflict %s %d)%s", stamp, seq, ext)
 		}
-		maxStem := maxFilenameBytes - len(suffix)
+		maxStem := maxBaseBytes - len(suffix)
 		if maxStem < 1 {
 			return "", errors.New("conflict filename suffix exceeds limit")
 		}
-		candidate := truncateUTF8Bytes(stem, maxStem) + suffix
-		dstPath := filepath.Join(s.designsDir, candidate)
-		if _, err := os.Stat(dstPath); errors.Is(err, os.ErrNotExist) {
+		baseCandidate := truncateUTF8Bytes(stem, maxStem) + suffix
+		candidateRel := baseCandidate
+		if parentDir != "." && parentDir != "" {
+			candidateRel = parentDir + "/" + baseCandidate
+		}
+		dstPath := filepath.Join(dstDir, baseCandidate)
+		if _, err := os.Lstat(dstPath); errors.Is(err, os.ErrNotExist) {
 			if err := copyFileAtomic(srcPath, dstPath); err != nil {
 				return "", err
 			}
-			if info, err := os.Stat(dstPath); err == nil {
-				s.setCachedSha(candidate, info.Size(), info.ModTime().UnixNano(), oldSha)
+			if info, err := os.Lstat(dstPath); err == nil {
+				s.setCachedSha(candidateRel, info.Size(), info.ModTime().UnixNano(), oldSha)
 			}
-			return candidate, nil
+			return candidateRel, nil
 		} else if err != nil {
 			return "", err
 		}
@@ -1107,48 +1531,102 @@ func (s *Server) handleBackupSubpath(w http.ResponseWriter, r *http.Request) {
 		s.handleListBackups(w, r, "")
 		return
 	}
-	parts := strings.Split(rawTail, "/")
-	if len(parts) > 2 {
-		http.NotFound(w, r)
+	isDirListSuffix := strings.HasSuffix(rawTail, "/")
+	if isDirListSuffix {
+		rawTail = strings.TrimSuffix(rawTail, "/")
+	}
+	if rawTail == "" || strings.HasPrefix(rawTail, "/") {
+		http.Error(w, "invalid backup path", http.StatusBadRequest)
 		return
 	}
-	for _, part := range parts {
-		lower := strings.ToLower(part)
+	rawSegs := strings.Split(rawTail, "/")
+	segs := make([]string, 0, len(rawSegs))
+	for _, seg := range rawSegs {
+		if seg == "" {
+			http.Error(w, "empty path segment", http.StatusBadRequest)
+			return
+		}
+		lower := strings.ToLower(seg)
 		if strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") {
 			http.Error(w, "encoded slash not allowed", http.StatusBadRequest)
 			return
 		}
+		dec, err := url.PathUnescape(seg)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if strings.ContainsAny(dec, `/\`) {
+			http.Error(w, "slash not allowed in path segment", http.StatusBadRequest)
+			return
+		}
+		segs = append(segs, dec)
 	}
 
-	designName, err := url.PathUnescape(parts[0])
-	if err != nil {
+	fullCandidate := strings.Join(segs, "/")
+	if isDirListSuffix || len(segs) == 1 {
+		if err := ValidateDesignPath(fullCandidate); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.handleListBackups(w, r, fullCandidate)
+		return
+	}
+
+	parentDesign := strings.Join(segs[:len(segs)-1], "/")
+	lastSeg := segs[len(segs)-1]
+
+	isBackupFile := false
+	if ValidateDesignPath(parentDesign) == nil && ValidateBackupFileName(lastSeg) == nil {
+		if backupSnapshotRe.MatchString(lastSeg) {
+			isBackupFile = true
+		} else if fullErr := ValidateDesignPath(fullCandidate); fullErr == nil {
+			s.fileMu.RLock()
+			if bp, err := resolveSafeBackupDir(s.backupsDir, parentDesign, false); err == nil {
+				if info, lErr := os.Lstat(filepath.Join(bp, lastSeg)); lErr == nil && info.Mode().IsRegular() {
+					isBackupFile = true
+				}
+			}
+			s.fileMu.RUnlock()
+		} else {
+			http.Error(w, fullErr.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+
+	if !isBackupFile {
+		if err := ValidateDesignPath(fullCandidate); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.handleListBackups(w, r, fullCandidate)
+		return
+	}
+
+	if err := ValidateDesignPath(parentDesign); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := ValidateDesignName(designName); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	if len(parts) == 1 || parts[1] == "" {
-		s.handleListBackups(w, r, designName)
-		return
-	}
-
-	backupFile, err := url.PathUnescape(parts[1])
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	if err := ValidateBackupFileName(backupFile); err != nil {
+	if err := ValidateBackupFileName(lastSeg); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
 	s.fileMu.RLock()
-	fullPath := filepath.Join(s.backupsDir, designName, backupFile)
-	info, err := os.Stat(fullPath)
-	if errors.Is(err, os.ErrNotExist) || (err == nil && info.IsDir()) {
+	designBackupDir, err := resolveSafeBackupDir(s.backupsDir, parentDesign, false)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, errSymlinkOrNonRegular) || errors.Is(err, errParentNotDir) {
+		s.fileMu.RUnlock()
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		s.fileMu.RUnlock()
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	fullPath := filepath.Join(designBackupDir, lastSeg)
+	info, err := os.Lstat(fullPath)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && !info.Mode().IsRegular()) {
 		s.fileMu.RUnlock()
 		http.NotFound(w, r)
 		return
@@ -1169,55 +1647,96 @@ func (s *Server) handleBackupSubpath(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": backupFile}))
-	http.ServeContent(w, r, backupFile, info.ModTime(), f)
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": lastSeg}))
+	http.ServeContent(w, r, lastSeg, info.ModTime(), f)
 }
 
 func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request, filterDesign string) {
 	s.fileMu.RLock()
 	defer s.fileMu.RUnlock()
 
-	var designs []string
+	backups := make([]BackupEntry, 0)
 	if filterDesign != "" {
-		designs = []string{filterDesign}
-	} else {
-		dirs, err := os.ReadDir(s.backupsDir)
+		dirPath, err := resolveSafeBackupDir(s.backupsDir, filterDesign, false)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, errSymlinkOrNonRegular) || errors.Is(err, errParentNotDir) {
+			writeJSON(w, http.StatusOK, map[string]any{"backups": backups})
+			return
+		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		for _, d := range dirs {
-			if d.IsDir() {
-				designs = append(designs, d.Name())
-			}
-		}
-	}
-
-	backups := make([]BackupEntry, 0)
-	for _, design := range designs {
-		dirPath := filepath.Join(s.backupsDir, design)
 		entries, err := os.ReadDir(dirPath)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 		for _, de := range entries {
-			if de.IsDir() || strings.HasPrefix(de.Name(), ".") {
+			if strings.HasPrefix(de.Name(), ".") {
 				continue
 			}
-			info, err := de.Info()
-			if err != nil {
+			info, err := os.Lstat(filepath.Join(dirPath, de.Name()))
+			if err != nil || !info.Mode().IsRegular() {
 				continue
 			}
 			backups = append(backups, BackupEntry{
-				Design:     design,
+				Design:     filterDesign,
 				BackupFile: de.Name(),
 				Size:       info.Size(),
 				MtimeMs:    info.ModTime().UnixMilli(),
 			})
+		}
+	} else {
+		var walkBackups func(curFull, curRel string, segDepth int) error
+		walkBackups = func(curFull, curRel string, segDepth int) error {
+			entries, err := os.ReadDir(curFull)
+			if err != nil {
+				return err
+			}
+			for _, de := range entries {
+				name := de.Name()
+				if strings.HasPrefix(name, ".") {
+					continue
+				}
+				fullPath := filepath.Join(curFull, name)
+				info, err := os.Lstat(fullPath)
+				if err != nil || info.Mode()&os.ModeSymlink != 0 {
+					continue
+				}
+				if info.Mode().IsDir() {
+					if segDepth+1 > maxPathSegments {
+						continue
+					}
+					nextRel := name
+					if curRel != "" {
+						nextRel = curRel + "/" + name
+					}
+					if len(nextRel) > maxPathBytes {
+						continue
+					}
+					if err := walkBackups(fullPath, nextRel, segDepth+1); err != nil && !errors.Is(err, os.ErrNotExist) {
+						log.Printf("[backups] skipping unreadable dir %q: %v", nextRel, err)
+					}
+					continue
+				}
+				if !info.Mode().IsRegular() || curRel == "" {
+					continue
+				}
+				if ValidateDesignPath(curRel) != nil || ValidateBackupFileName(name) != nil {
+					continue
+				}
+				backups = append(backups, BackupEntry{
+					Design:     curRel,
+					BackupFile: name,
+					Size:       info.Size(),
+					MtimeMs:    info.ModTime().UnixMilli(),
+				})
+			}
+			return nil
+		}
+		if err := walkBackups(s.backupsDir, "", 0); err != nil && !errors.Is(err, os.ErrNotExist) {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
 		}
 	}
 

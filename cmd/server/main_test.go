@@ -879,3 +879,316 @@ func TestRenameFileEndpoint(t *testing.T) {
 		}
 	}
 }
+
+func TestSubfoldersMkdirRenameBackupsConflictsAndSymlinks(t *testing.T) {
+	srv, _, dataDir := setupTestServer(t, 4)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	client := ts.Client()
+	encodeRel := func(rel string) string {
+		segs := strings.Split(rel, "/")
+		for i, seg := range segs {
+			segs[i] = url.PathEscape(seg)
+		}
+		return strings.Join(segs, "/")
+	}
+	doMkdir := func(p string) *http.Response {
+		t.Helper()
+		payload, _ := json.Marshal(MkdirRequest{Path: p})
+		resp, err := client.Post(ts.URL+"/api/mkdir", "application/json", bytes.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// 1. Create nested and empty directories via POST /api/mkdir
+	for _, dirPath := range []string{"Robotics/Arm v2", "EmptyProject"} {
+		resp := doMkdir(dirPath)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST /api/mkdir %q status = %d, want 200", dirPath, resp.StatusCode)
+		}
+	}
+
+	// Reject invalid/reserved folder names
+	tooDeep := strings.TrimSuffix(strings.Repeat("d/", maxDirSegments+1), "/")
+	for _, badDir := range []string{
+		"",
+		"../evil",
+		".git",
+		"Robotics/.hidden",
+		"display-cache",
+		"__local_imports",
+		"channel-beta",
+		"Robotics/display-cache/sub",
+		`a\b`,
+		tooDeep,
+	} {
+		resp := doMkdir(badDir)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("POST /api/mkdir bad=%q status = %d, want 400", badDir, resp.StatusCode)
+		}
+	}
+
+	// File-as-directory collision returns 409 Conflict
+	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/files/RootFile.sc", bytes.NewReader([]byte("root")))
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT RootFile.sc status = %d", resp.StatusCode)
+	}
+	resp = doMkdir("RootFile.sc/Child")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("POST /api/mkdir under existing regular file status = %d, want 409", resp.StatusCode)
+	}
+
+	// 2. Upload, GET + 304, overwrite backup, and global/per-file backup API inside subfolder
+	subRel := "Robotics/Arm v2/Joint (1).sc"
+	subEnc := encodeRel(subRel)
+
+	v1 := []byte("joint-v1")
+	req, _ = http.NewRequest(http.MethodPut, ts.URL+"/api/files/"+subEnc, bytes.NewReader(v1))
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var put1 PutFileResponse
+	_ = json.NewDecoder(resp.Body).Decode(&put1)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || put1.Name != subRel {
+		t.Fatalf("PUT %q failed: status=%d resp=%+v", subRel, resp.StatusCode, put1)
+	}
+
+	resp, err = client.Get(ts.URL + "/api/files/" + subEnc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotV1, _ := io.ReadAll(resp.Body)
+	etag1 := resp.Header.Get("ETag")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(gotV1, v1) {
+		t.Fatalf("GET %q mismatch: status=%d body=%q", subRel, resp.StatusCode, gotV1)
+	}
+
+	req304, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/files/"+subEnc, nil)
+	req304.Header.Set("If-None-Match", etag1)
+	resp304, err := client.Do(req304)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp304.Body.Close()
+	if resp304.StatusCode != http.StatusNotModified {
+		t.Fatalf("If-None-Match on subfolder file status = %d, want 304", resp304.StatusCode)
+	}
+
+	// Sequential overwrite creates subfolder rolling backup
+	v2 := []byte("joint-v2")
+	req, _ = http.NewRequest(http.MethodPut, ts.URL+"/api/files/"+subEnc, bytes.NewReader(v2))
+	req.Header.Set("X-Base-SHA256", put1.Sha256)
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var put2 PutFileResponse
+	_ = json.NewDecoder(resp.Body).Decode(&put2)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || put2.ConflictCopy != "" {
+		t.Fatalf("PUT v2 subfolder failed: %+v", put2)
+	}
+
+	resp, err = client.Get(ts.URL + "/api/backups/" + subEnc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var subBackups struct {
+		Backups []BackupEntry `json:"backups"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&subBackups)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(subBackups.Backups) != 1 || subBackups.Backups[0].Design != subRel {
+		t.Fatalf("GET /api/backups/%s = status=%d items=%+v", subEnc, resp.StatusCode, subBackups.Backups)
+	}
+
+	dlResp, err := client.Get(ts.URL + "/api/backups/" + subEnc + "/" + url.PathEscape(subBackups.Backups[0].BackupFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dlBytes, _ := io.ReadAll(dlResp.Body)
+	dlResp.Body.Close()
+	if dlResp.StatusCode != http.StatusOK || !bytes.Equal(dlBytes, v1) {
+		t.Fatalf("downloading subfolder backup failed: status=%d body=%q", dlResp.StatusCode, dlBytes)
+	}
+
+	// Global /api/backups includes nested subfolder design backups
+	allBResp, err := client.Get(ts.URL + "/api/backups")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var allBackups struct {
+		Backups []BackupEntry `json:"backups"`
+	}
+	_ = json.NewDecoder(allBResp.Body).Decode(&allBackups)
+	allBResp.Body.Close()
+	if len(allBackups.Backups) == 0 || allBackups.Backups[0].Design != subRel {
+		t.Fatalf("expected %q in global /api/backups, got %+v", subRel, allBackups.Backups)
+	}
+
+	// 3. Long 255-byte filename inside subfolder produces valid conflict copy in same subfolder
+	longBase := strings.Repeat("b", 252) + ".sc"
+	longSubRel := "Robotics/Arm v2/" + longBase
+	longSubEnc := encodeRel(longSubRel)
+	req, _ = http.NewRequest(http.MethodPut, ts.URL+"/api/files/"+longSubEnc, bytes.NewReader([]byte("long-sub-v1")))
+	resp, _ = client.Do(req)
+	var lp1 PutFileResponse
+	_ = json.NewDecoder(resp.Body).Decode(&lp1)
+	resp.Body.Close()
+
+	req, _ = http.NewRequest(http.MethodPut, ts.URL+"/api/files/"+longSubEnc, bytes.NewReader([]byte("long-sub-v2")))
+	req.Header.Set("X-Base-SHA256", lp1.Sha256)
+	resp, _ = client.Do(req)
+	resp.Body.Close()
+
+	req, _ = http.NewRequest(http.MethodPut, ts.URL+"/api/files/"+longSubEnc, bytes.NewReader([]byte("long-sub-stale")))
+	req.Header.Set("X-Base-SHA256", lp1.Sha256)
+	resp, _ = client.Do(req)
+	var lp3 PutFileResponse
+	_ = json.NewDecoder(resp.Body).Decode(&lp3)
+	resp.Body.Close()
+	if lp3.ConflictCopy == "" || !strings.HasPrefix(lp3.ConflictCopy, "Robotics/Arm v2/") {
+		t.Fatalf("expected subfolder conflict copy, got %+v", lp3)
+	}
+	if err := ValidateDesignPath(lp3.ConflictCopy); err != nil {
+		t.Fatalf("conflict copy path invalid (%v): %q", err, lp3.ConflictCopy)
+	}
+	gotLongConflict, err := os.ReadFile(filepath.Join(dataDir, "designs", filepath.FromSlash(lp3.ConflictCopy)))
+	if err != nil || string(gotLongConflict) != "long-sub-v2" {
+		t.Fatalf("reading subfolder conflict copy: err=%v body=%q", err, gotLongConflict)
+	}
+
+	// 4. Cross-folder POST /api/rename creates new target folders & _renamed_ backup, then DELETE works
+	movedRel := "Archive/2026/Joint_v1.sc"
+	rnPayload, _ := json.Marshal(RenameFileRequest{From: subRel, To: movedRel, Overwrite: false})
+	rnResp, err := client.Post(ts.URL+"/api/rename", "application/json", bytes.NewReader(rnPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rnBody, _ := io.ReadAll(rnResp.Body)
+	rnResp.Body.Close()
+	if rnResp.StatusCode != http.StatusOK {
+		t.Fatalf("cross-folder rename failed: status=%d body=%s", rnResp.StatusCode, rnBody)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "designs", filepath.FromSlash(subRel))); !os.IsNotExist(err) {
+		t.Fatalf("old subfolder path %q still exists after rename", subRel)
+	}
+	movedBytes, err := os.ReadFile(filepath.Join(dataDir, "designs", filepath.FromSlash(movedRel)))
+	if err != nil || !bytes.Equal(movedBytes, v2) {
+		t.Fatalf("moved design mismatch: err=%v body=%q", err, movedBytes)
+	}
+
+	// Delete inside subfolder creates _deleted_ backup
+	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/files/"+encodeRel(movedRel), nil)
+	delResp, err := client.Do(delReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE subfolder file status = %d", delResp.StatusCode)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "designs", filepath.FromSlash(movedRel))); !os.IsNotExist(err) {
+		t.Fatalf("expected %q to be deleted", movedRel)
+	}
+
+	// 5. Symlinked intermediate directory must be hidden from /api/state and rejected by all handlers
+	outsideDir := t.TempDir()
+	outsideSecret := filepath.Join(outsideDir, "Secret.sc")
+	if err := os.WriteFile(outsideSecret, []byte("outside-secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(dataDir, "designs", "LinkedFolder")); err != nil {
+		t.Fatal(err)
+	}
+
+	stResp, err := client.Get(ts.URL + "/api/state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st StateResponse
+	_ = json.NewDecoder(stResp.Body).Decode(&st)
+	stResp.Body.Close()
+	for _, d := range st.Dirs {
+		if d == "LinkedFolder" || strings.HasPrefix(d, "LinkedFolder/") {
+			t.Fatalf("symlinked folder leaked into /api/state dirs: %+v", st.Dirs)
+		}
+	}
+	for _, f := range st.Files {
+		if strings.HasPrefix(f.Name, "LinkedFolder/") {
+			t.Fatalf("file under symlinked folder leaked into /api/state files: %+v", st.Files)
+		}
+	}
+	hasArmDir := false
+	hasEmptyDir := false
+	for _, d := range st.Dirs {
+		if d == "Robotics/Arm v2" {
+			hasArmDir = true
+		}
+		if d == "EmptyProject" {
+			hasEmptyDir = true
+		}
+	}
+	if !hasArmDir || !hasEmptyDir {
+		t.Fatalf("expected Robotics/Arm v2 and EmptyProject in /api/state dirs, got %+v", st.Dirs)
+	}
+
+	// GET through symlinked dir returns 404; PUT/DELETE/mkdir/rename return 400 and never touch outsideDir
+	symGet, _ := client.Get(ts.URL + "/api/files/LinkedFolder/Secret.sc")
+	symGet.Body.Close()
+	if symGet.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET via symlinked dir status = %d, want 404", symGet.StatusCode)
+	}
+
+	symPutReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/files/LinkedFolder/Secret.sc", strings.NewReader("pwn"))
+	symPutResp, _ := client.Do(symPutReq)
+	symPutResp.Body.Close()
+	if symPutResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("PUT via symlinked dir status = %d, want 400", symPutResp.StatusCode)
+	}
+
+	symDelReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/files/LinkedFolder/Secret.sc", nil)
+	symDelResp, _ := client.Do(symDelReq)
+	symDelResp.Body.Close()
+	if symDelResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("DELETE via symlinked dir status = %d, want 400", symDelResp.StatusCode)
+	}
+
+	symMkdir := doMkdir("LinkedFolder/NewSub")
+	symMkdir.Body.Close()
+	if symMkdir.StatusCode != http.StatusBadRequest {
+		t.Fatalf("mkdir via symlinked dir status = %d, want 400", symMkdir.StatusCode)
+	}
+
+	symRn1, _ := json.Marshal(RenameFileRequest{From: "RootFile.sc", To: "LinkedFolder/Moved.sc"})
+	symRn1Resp, _ := client.Post(ts.URL+"/api/rename", "application/json", bytes.NewReader(symRn1))
+	symRn1Resp.Body.Close()
+	if symRn1Resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("rename into symlinked dir status = %d, want 400", symRn1Resp.StatusCode)
+	}
+
+	symRn2, _ := json.Marshal(RenameFileRequest{From: "LinkedFolder/Secret.sc", To: "SafeMoved.sc"})
+	symRn2Resp, _ := client.Post(ts.URL+"/api/rename", "application/json", bytes.NewReader(symRn2))
+	symRn2Resp.Body.Close()
+	if symRn2Resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("rename from symlinked dir status = %d, want 400", symRn2Resp.StatusCode)
+	}
+
+	if curSecret, err := os.ReadFile(outsideSecret); err != nil || string(curSecret) != "outside-secret" {
+		t.Fatalf("outside secret was modified or deleted via symlink! err=%v content=%q", err, curSecret)
+	}
+}

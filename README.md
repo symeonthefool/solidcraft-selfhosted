@@ -11,9 +11,9 @@ Upstream SolidCraft's official `ghcr.io/tangency-labs/solidcraft-web` container 
 - **Full native SolidCraft Web UI:** Keeps the Start Page, 3D thumbnail previews, multiple tabs, STEP/IGES/STL/3MF/DXF/SVG import & export, and 2D drawing PDF printing completely intact.
 - **Built-in Remote MCP Server (`/mcp` & `/mcp/<token>`):** Exposes SolidCraft's official `solidcraft-cli mcp` Streamable HTTP server directly on your container's HTTP(S) port, operating directly on `/data/designs/`. When an AI agent builds and saves a `.sc` file via MCP, open browser tabs automatically pull it and offer a one-click **Open** banner.
 - **Client-GPU 3D UI + Optional Server GPU Acceleration for MCP:** Interactive 3D viewport rendering runs natively in your browser on your viewing device's GPU via WebGPU/WebGL2. Passing through a host NVIDIA or `/dev/dri` (Intel/AMD) GPU accelerates headless server-side MCP 3D `screenshot` renders (`--render-gpu`, auto-detected at startup with automatic CPU fallback).
-- **Unified Server File Dialogs (`Save`, `Save As`, `Open`, `Rename`):** Intercepts `Save` (`Ctrl+S`), `Save As` (`Ctrl+Shift+S`), and `Open` (`Ctrl+O`) on HTTPS/localhost with an in-page Server File Dialog backed by OPFS + `/data/designs/` (prompting for a filename on the first save of `Untitled`, saving silently on subsequent `Ctrl+S`, providing one-click **Rename** / **Delete** / **Download** actions via `POST /api/rename`, and supporting **Import from Computer…** for local `.sc` / `.step` / `.stl` files).
+- **Unified Server File Dialogs (`Save`, `Save As`, `Open`, `Rename`, Folders):** Intercepts `Save` (`Ctrl+S`), `Save As` (`Ctrl+Shift+S`), and `Open` (`Ctrl+O`) on HTTPS/localhost with an in-page Server File Dialog backed by OPFS + `/data/designs/` (prompting for a filename on the first save of `Untitled`, saving silently on subsequent `Ctrl+S`, browsing and searching nested subfolders with breadcrumbs and **`+ New Folder`** via `POST /api/mkdir`, offering one-click **Rename** / **Delete** / **Download**, and supporting **Import from Computer…** for local `.sc` / `.step` / `.stl` files).
 - **Cross-device preferences sync:** Synchronizes `solidcraft.prefs` (units, navigation presets, theme, shortcuts), `solidcraft.loading-tone`, and `solidcraft.view-memory` across devices, with live `StorageEvent` updates.
-- **Rolling server-side backups & conflict protection:** Every overwrite with changed bytes or deletion snapshots the previous file under `/data/backups/<filename>/` (default retention: `20`). Concurrent saves preserve newer server revisions as `<name> (conflict <timestamp>).sc`.
+- **Rolling server-side backups & conflict protection:** Every overwrite with changed bytes, rename, or deletion snapshots the previous file under `/data/backups/<relative-path>/` (default retention: `20`). Concurrent saves preserve newer server revisions as `<name> (conflict <timestamp>).sc` in the same folder.
 - **Zero-compile automated updates:** GitHub Actions checks `tangency-labs/solidcraft` releases every 6 hours, validates SHA-256 checksums for both `solidcraft-web` and `solidcraft-cli`, smoke-tests the container (including live MCP modeling & screenshots), and publishes multi-arch (`linux/amd64`, `linux/arm64`) images to GHCR.
 
 ---
@@ -193,17 +193,17 @@ Browsers disable both **WebGPU** and **OPFS** on plain `http://192.168.x.x` LAN 
 ## How Sync & Backups Work
 
 ### What is synced vs. kept device-local
-- **Synced to `/data/designs/`:** User designs and drawings saved in OPFS root (`.sc`, `.solidcraft`, `.scprt`, `.scasm`, `.scdwg`, `.scdwgt`, `.json`) — shared directly with the built-in MCP server and managed via the Server File Dialogs (`Save`, `Save As`, `Open`, `Rename` via `POST /api/rename`).
+- **Synced to `/data/designs/` (including nested subfolders):** Designs, STEP/mesh imports, and drawings in `/data/designs/` (including host-mounted CAD trees such as `- /srv/cad:/data/designs`) are listed via `/api/state`, browsable and globally searchable in the Server File Dialogs (`Save`, `Save As`, `Open`, `Rename`, **`+ New Folder`**), and shared directly with `/mcp`. Root-level designs pre-sync into OPFS on page load so they appear on SolidCraft's Start Page; subfolder designs are fetched on demand into matching OPFS subfolders when opened and sync saves silently back to the same subfolder. Symlinks and internal folders (`display-cache`, `__local_imports`, `channel-*`, hidden `.` entries) are excluded for safety.
 - **Kept local to each browser:** `display-cache/` (512 MiB GPU mesh cache), `__local_imports/` (non-design local imports such as STEP/STL), `recovery.sc` / `recovery.json`, `keep-*` per-tab unsaved crash drafts, and `solidcraft.webgl` / `egui_memory_ron` GPU driver flags.
 - **Synced to `/data/prefs.json`:** `solidcraft.prefs`, `rc:solidcraft.prefs`, `edge:solidcraft.prefs`, `solidcraft.loading-tone`, `solidcraft.view-memory`.
 
 ### Restoring backups
-Every overwrite, rename, or deletion from the browser saves a timestamped snapshot inside `/data/backups/<filename>/`:
+Every overwrite, rename, or deletion from the browser saves a timestamped snapshot inside `/data/backups/<relative-path>/`:
 
-- From disk: copy the desired `.sc` snapshot from `./data/backups/<name>/` back into `./data/designs/<name>`.
+- From disk: copy the desired `.sc` snapshot from `./data/backups/<relative-path>/` back into `./data/designs/<relative-path>`.
 - Over HTTP API:
-  - List backups: `GET /api/backups` or `GET /api/backups/<name>`
-  - Download snapshot: `GET /api/backups/<name>/<backupFile>`
+  - List backups: `GET /api/backups` or `GET /api/backups/<relative-path>`
+  - Download snapshot: `GET /api/backups/<relative-path>/<backupFile>`
 
 ---
 

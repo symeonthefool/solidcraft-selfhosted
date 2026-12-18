@@ -1,4 +1,4 @@
-# Self-hosted SolidCraft (Web + Server-Backed Storage, Preferences Sync & Rolling Backups)
+# Self-hosted SolidCraft (Web + OPFS Sync + Remote MCP + Optional GPU Screenshots)
 #
 # Exposes plain HTTP on port 8080 by default so you can place it behind your existing
 # HTTPS reverse proxy (Caddy, Traefik, Nginx, Tailscale Serve, or Cloudflare Tunnel).
@@ -16,6 +16,31 @@ services:
       PGID: "${PGID:-1000}"
       SOLIDCRAFT_MAX_BACKUPS: "${SOLIDCRAFT_MAX_BACKUPS:-20}"
       SOLIDCRAFT_MAX_FILE_MB: "${SOLIDCRAFT_MAX_FILE_MB:-256}"
+      SOLIDCRAFT_MCP_ENABLED: "${SOLIDCRAFT_MCP_ENABLED:-true}"
+      # Optional: leave empty to auto-generate a 64-char token at ./data/mcp.token
+      SOLIDCRAFT_MCP_TOKEN: "${SOLIDCRAFT_MCP_TOKEN:-}"
+      # auto = enable --render-gpu when a hardware Vulkan GPU is detected, else CPU
+      SOLIDCRAFT_MCP_RENDER_GPU: "${SOLIDCRAFT_MCP_RENDER_GPU:-auto}"
     volumes:
       - ./data:/data
+    # -------------------------------------------------------------------------
+    # Optional Server GPU Passthrough (accelerates headless MCP 3D screenshots)
+    # Note: The interactive web UI already renders in your browser via WebGPU/WebGL2
+    # using your viewing device's GPU. Uncomment the sections below for your server GPU.
+    # -------------------------------------------------------------------------
+    # NVIDIA Container Toolkit (Docker GPU runtime):
+    #   environment: (add)
+    #     NVIDIA_VISIBLE_DEVICES: all
+    #     NVIDIA_DRIVER_CAPABILITIES: compute,graphics,utility
+    #   deploy:
+    #     resources:
+    #       reservations:
+    #         devices:
+    #           - driver: nvidia
+    #             count: 1
+    #             capabilities: [compute, graphics, utility]
+    #
+    # Intel / AMD GPU (or DRM device access alongside NVIDIA):
+    #   devices:
+    #     - /dev/dri:/dev/dri
     restart: unless-stopped

@@ -38,6 +38,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.24"
+          cache: false
 
       - name: Run Go unit tests
         run: go test -v ./...
@@ -164,7 +165,7 @@ jobs:
             SOLIDCRAFT_TAG=${{ steps.upstream.outputs.version }}
           labels: |
             org.opencontainers.image.title=SolidCraft Self-Hosted
-            org.opencontainers.image.description=Self-hosted SolidCraft web CAD with server-side OPFS sync, preferences sync, and rolling backups
+            org.opencontainers.image.description=Self-hosted SolidCraft web CAD with OPFS sync, rolling backups, built-in Remote MCP (/mcp), and optional GPU screenshot acceleration
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.upstream.outputs.version }}
             org.opencontainers.image.licenses=MIT

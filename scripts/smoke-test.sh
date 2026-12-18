@@ -23,18 +23,31 @@ docker run -d --name "$CONTAINER_NAME" \
   -v "${TMP_DATA}:/data" \
   "$IMAGE" >/dev/null
 
-echo "[smoke] Waiting for /api/healthz..."
+echo "[smoke] Waiting for /api/healthz and MCP readiness..."
 healthy=0
-for _ in $(seq 1 40); do
+for _ in $(seq 1 60); do
   if curl -fsS "${BASE_URL}/api/healthz" >/tmp/smoke-healthz-$$.json 2>/dev/null; then
-    healthy=1
-    break
+    if python3 - <<'PY' /tmp/smoke-healthz-$$.json >/dev/null 2>&1
+import json, sys
+with open(sys.argv[1]) as f:
+    data = json.load(f)
+assert data.get("ok") is True
+mcp = data.get("mcp", {})
+assert mcp.get("enabled") is True
+assert mcp.get("ready") is True
+PY
+    then
+      healthy=1
+      break
+    fi
   fi
   sleep 0.5
 done
 if [ "$healthy" -ne 1 ]; then
-  echo "ERROR: Container failed health check; logs:"
+  echo "ERROR: Container or MCP backend failed health check; last healthz & logs:"
+  cat /tmp/smoke-healthz-$$.json 2>/dev/null || true
   docker logs "$CONTAINER_NAME" || true
+  rm -f /tmp/smoke-healthz-$$.json
   exit 1
 fi
 
@@ -42,18 +55,22 @@ python3 - <<'PY' /tmp/smoke-healthz-$$.json
 import json, sys
 with open(sys.argv[1]) as f:
     data = json.load(f)
-assert data.get("ok") is True, data
-assert data.get("solidcraftVersion"), f"missing solidcraftVersion: {data}"
-print(f"[smoke] Healthy! Upstream SolidCraft version: {data['solidcraftVersion']}")
+print(f"[smoke] Healthy! Upstream SolidCraft={data['solidcraftVersion']} MCP={data['mcp']}")
 PY
 rm -f /tmp/smoke-healthz-$$.json
 
 echo "[smoke] Verifying index.html and sw.js patches..."
 INDEX_HTML="$(curl -fsS "${BASE_URL}/")"
-echo "$INDEX_HTML" | grep -q "import './solidcraft-sync.js';"
+if [[ "$INDEX_HTML" != *"import './solidcraft-sync.js';"* ]]; then
+  echo "ERROR: patched index.html missing solidcraft-sync.js import" >&2
+  exit 1
+fi
 
 SW_JS="$(curl -fsS "${BASE_URL}/sw.js")"
-echo "$SW_JS" | grep -q 'startsWith(url("api/"))'
+if [[ "$SW_JS" != *'reqPath.startsWith(url("api/"))'* ]] || [[ "$SW_JS" != *'reqPath.startsWith(url("mcp/"))'* ]]; then
+  echo "ERROR: patched sw.js missing api/ or mcp/ bypass" >&2
+  exit 1
+fi
 
 echo "[smoke] Verifying every file in build.json matches SHA-256 over HTTP..."
 BUILD_JSON="$(curl -fsS "${BASE_URL}/build.json")"
@@ -78,19 +95,27 @@ for entry in files:
 print(f"[smoke] Verified {len(files)} manifest files (SHA-256 & byte lengths match)")
 PY
 
-echo "[smoke] Verifying design CRUD, rolling backups, conflict copy, prefs, and traversal rejection..."
-python3 - <<'PY' "$BASE_URL"
-import json, sys, urllib.error, urllib.request
+echo "[smoke] Verifying design CRUD, rolling backups, conflict copy, prefs, traversal rejection, and Remote MCP..."
+MCP_TOKEN="$(tr -d '[:space:]' < "${TMP_DATA}/mcp.token")"
+if [ "${#MCP_TOKEN}" -lt 16 ]; then
+  echo "ERROR: generated mcp.token missing or too short"
+  exit 1
+fi
+
+python3 - <<'PY' "$BASE_URL" "$MCP_TOKEN"
+import base64, http.client, json, sys, urllib.error, urllib.request
+from urllib.parse import urlparse
 
 base = sys.argv[1]
+mcp_token = sys.argv[2]
 
 def req(method, path, body=None, headers=None):
     r = urllib.request.Request(base + path, data=body, method=method, headers=headers or {})
     try:
-        with urllib.request.urlopen(r) as resp:
-            return resp.status, dict(resp.headers), resp.read()
+        with urllib.request.urlopen(r, timeout=30) as resp:
+            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
     except urllib.error.HTTPError as e:
-        return e.code, dict(e.headers), e.read()
+        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
 
 # PUT /api/files/Bracket%20(1).sc
 st, _, b1 = req("PUT", "/api/files/Bracket%20(1).sc", b"v1-bytes", {"Content-Type": "application/octet-stream"})
@@ -133,10 +158,8 @@ st, _, p1 = req("PUT", "/api/prefs", json.dumps({"items": {"solidcraft.loading-t
 assert st == 200 and json.loads(p1)["revision"] == 1, (st, p1)
 
 # Traversal and reserved name rejections (HTTP 400)
-import http.client
-from urllib.parse import urlparse
 parsed = urlparse(base)
-for bad in ["/api/files/../secret.sc", "/api/files/..%2Fsecret.sc", "/api/files/recovery.sc", "/api/files/keep-12-0.sc"]:
+for bad in ["/api/files/../secret.sc", "/api/files/..%2Fsecret.sc", "/api/files/recovery.sc", "/api/files/keep-123-0.sc"]:
     conn = http.client.HTTPConnection(parsed.hostname, parsed.port)
     conn.request("PUT", bad, b"x")
     resp = conn.getresponse()
@@ -144,5 +167,86 @@ for bad in ["/api/files/../secret.sc", "/api/files/..%2Fsecret.sc", "/api/files/
     conn.close()
     assert resp.status == 400, f"expected 400 for {bad}, got {resp.status}"
 
-print("[smoke] All API checks passed!")
+# --- Remote MCP checks ---
+# 1. Unauthenticated / invalid-token requests must return 401
+init_payload = json.dumps({
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "1"}},
+}).encode()
+
+st, _, _ = req("POST", "/mcp", init_payload, {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+assert st == 401, f"expected 401 for unauthenticated /mcp, got {st}"
+
+st, _, _ = req("POST", "/mcp/invalid-token-value", init_payload, {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+assert st == 401, f"expected 401 for invalid /mcp/<token>, got {st}"
+
+# 2. Initialize via Bearer header on /mcp (simulating remote HTTPS origin too)
+st, hdrs, init_body = req("POST", "/mcp", init_payload, {
+    "Authorization": f"Bearer {mcp_token}",
+    "Origin": "https://cad.example.com",
+    "Content-Type": "application/json",
+    "Accept": "application/json, text/event-stream",
+})
+assert st == 200, (st, init_body)
+sid = hdrs.get("mcp-session-id")
+assert sid, f"missing Mcp-Session-Id header: {hdrs}"
+
+# Send notifications/initialized
+st, _, notif_body = req("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode(), {
+    "Authorization": f"Bearer {mcp_token}",
+    "Mcp-Session-Id": sid,
+    "Content-Type": "application/json",
+    "Accept": "application/json, text/event-stream",
+})
+assert st in (200, 202, 204), (st, notif_body)
+
+def mcp_call(rpc_id, name, arguments, path=f"/mcp/{mcp_token}"):
+    payload = json.dumps({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    }).encode()
+    st, _, raw = req("POST", path, payload, {
+        "Mcp-Session-Id": sid,
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    })
+    assert st == 200, (name, st, raw)
+    data = json.loads(raw)
+    assert "error" not in data, (name, data)
+    res = data["result"]
+    assert res.get("isError") is not True, (name, res)
+    return res
+
+# 3. Model a 30x20x10 box via /mcp/<token> (secret URL auth)
+mcp_call(2, "batch", {
+    "commands": [{"command": "solid.box", "params": {"length": 30, "width": 20, "height": 10, "body_name": "SmokeBox"}}]
+})
+
+# 4. Measure volume == 6000 mm3
+m_res = mcp_call(3, "measure", {})
+m_json = json.loads(m_res["content"][0]["text"])
+assert abs(m_json["total"]["volume_mm3"] - 6000.0) < 1e-4, m_json
+
+# 5. Screenshot -> valid PNG
+s_res = mcp_call(4, "screenshot", {"view": "iso"})
+images = [c for c in s_res["content"] if c.get("type") == "image" and c.get("mimeType") == "image/png"]
+assert images, f"missing image/png in screenshot result: {s_res}"
+png_bytes = base64.b64decode(images[0]["data"])
+assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n"), "decoded screenshot is not valid PNG"
+print(f"[smoke] MCP screenshot verified ({len(png_bytes)} bytes PNG)")
+
+# 6. Save McpSmokeBox.sc -> verify visible in /api/state & downloadable via /api/files/McpSmokeBox.sc
+mcp_call(5, "execute", {"command": "file.save_as", "params": {"path": "McpSmokeBox.sc"}})
+st, _, state_raw = req("GET", "/api/state")
+assert st == 200
+state = json.loads(state_raw)
+assert any(f["name"] == "McpSmokeBox.sc" and f["size"] > 0 for f in state["files"]), state["files"]
+st, _, sc_bytes = req("GET", "/api/files/McpSmokeBox.sc")
+assert st == 200 and len(sc_bytes) > 0, (st, len(sc_bytes))
+
+print("[smoke] All API and Remote MCP checks passed!")
 PY

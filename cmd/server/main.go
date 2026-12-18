@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"compress/gzip"
+	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,9 +15,13 @@ import (
 	"log"
 	"maps"
 	"mime"
+	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -21,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -30,8 +39,13 @@ const (
 	defaultDataDir    = "/data"
 	defaultMaxBackups = 20
 	defaultMaxFileMB  = 256
+	defaultCLIBin     = "/usr/local/bin/solidcraft-cli"
 	maxPrefsBytes     = 8 << 20
 	gzipMinBytes      = 1024
+	minMCPTokenLen    = 16
+	mcpHomeDir        = "/tmp/solidcraft-home"
+	mcpCacheDir       = "/tmp/solidcraft-cache"
+	mcpRuntimeDir     = "/tmp/solidcraft-runtime"
 )
 
 var (
@@ -51,11 +65,33 @@ var (
 )
 
 type Config struct {
-	ListenAddr   string
-	SiteDir      string
-	DataDir      string
-	MaxBackups   int
-	MaxFileBytes int64
+	ListenAddr        string
+	SiteDir           string
+	DataDir           string
+	MaxBackups        int
+	MaxFileBytes      int64
+	MCPEnabled        bool
+	MCPToken          string
+	CLIBin            string
+	MCPRenderGPU      string
+	MCPSessionDesigns bool
+	MCPCompact        bool
+	MCPBackendURL     string
+}
+
+type GPUStatus struct {
+	Policy   string `json:"policy,omitempty"`
+	LandsOn  string `json:"landsOn,omitempty"`
+	Renderer string `json:"renderer,omitempty"`
+	Chosen   any    `json:"chosen,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
+type MCPHealthStatus struct {
+	Enabled   bool       `json:"enabled"`
+	Ready     bool       `json:"ready"`
+	RenderGPU bool       `json:"renderGpu"`
+	GPU       *GPUStatus `json:"gpu,omitempty"`
 }
 
 type FileEntry struct {
@@ -102,6 +138,7 @@ type Server struct {
 	designsDir      string
 	backupsDir      string
 	prefsPath       string
+	mcpTokenPath    string
 	upstreamVersion string
 
 	fileMu   sync.RWMutex
@@ -110,15 +147,35 @@ type Server struct {
 
 	prefsMu sync.RWMutex
 	prefs   PrefsState
+
+	mcpToken       string
+	mcpTokenSource string
+	gpuStatus      *GPUStatus
+	mcpTransport   *http.Transport
+
+	mcpMu          sync.RWMutex
+	mcpTargetURL   *url.URL
+	mcpReady       bool
+	mcpRenderGPU   bool
+	mcpReadyCh     chan struct{}
+	mcpClosed      bool
+	stopCh         chan struct{}
+	supervisorDone chan struct{}
+	closeOnce      sync.Once
 }
 
 func loadConfig() (Config, error) {
 	cfg := Config{
-		ListenAddr:   envOr("SOLIDCRAFT_LISTEN", defaultListenAddr),
-		SiteDir:      envOr("SOLIDCRAFT_SITE_DIR", defaultSiteDir),
-		DataDir:      envOr("SOLIDCRAFT_DATA_DIR", defaultDataDir),
-		MaxBackups:   defaultMaxBackups,
-		MaxFileBytes: defaultMaxFileMB << 20,
+		ListenAddr:    envOr("SOLIDCRAFT_LISTEN", defaultListenAddr),
+		SiteDir:       envOr("SOLIDCRAFT_SITE_DIR", defaultSiteDir),
+		DataDir:       envOr("SOLIDCRAFT_DATA_DIR", defaultDataDir),
+		MaxBackups:    defaultMaxBackups,
+		MaxFileBytes:  defaultMaxFileMB << 20,
+		MCPEnabled:    true,
+		MCPToken:      strings.TrimSpace(os.Getenv("SOLIDCRAFT_MCP_TOKEN")),
+		CLIBin:        envOr("SOLIDCRAFT_CLI_BIN", defaultCLIBin),
+		MCPRenderGPU:  "auto",
+		MCPBackendURL: strings.TrimSpace(os.Getenv("SOLIDCRAFT_MCP_BACKEND_URL")),
 	}
 
 	if v := strings.TrimSpace(os.Getenv("SOLIDCRAFT_MAX_BACKUPS")); v != "" {
@@ -137,7 +194,51 @@ func loadConfig() (Config, error) {
 		cfg.MaxFileBytes = n << 20
 	}
 
+	if v := strings.TrimSpace(os.Getenv("SOLIDCRAFT_MCP_ENABLED")); v != "" {
+		b, err := parseBoolEnv(v)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid SOLIDCRAFT_MCP_ENABLED %q: %w", v, err)
+		}
+		cfg.MCPEnabled = b
+	}
+
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("SOLIDCRAFT_MCP_RENDER_GPU"))); v != "" {
+		switch v {
+		case "auto", "true", "false":
+			cfg.MCPRenderGPU = v
+		default:
+			return cfg, fmt.Errorf("invalid SOLIDCRAFT_MCP_RENDER_GPU %q: must be auto, true, or false", v)
+		}
+	}
+
+	if v := strings.TrimSpace(os.Getenv("SOLIDCRAFT_MCP_SESSION_DESIGNS")); v != "" {
+		b, err := parseBoolEnv(v)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid SOLIDCRAFT_MCP_SESSION_DESIGNS %q: %w", v, err)
+		}
+		cfg.MCPSessionDesigns = b
+	}
+
+	if v := strings.TrimSpace(os.Getenv("SOLIDCRAFT_MCP_COMPACT")); v != "" {
+		b, err := parseBoolEnv(v)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid SOLIDCRAFT_MCP_COMPACT %q: %w", v, err)
+		}
+		cfg.MCPCompact = b
+	}
+
 	return cfg, nil
+}
+
+func parseBoolEnv(v string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "true", "1", "yes", "on":
+		return true, nil
+	case "false", "0", "no", "off":
+		return false, nil
+	default:
+		return false, errors.New("expected true/false/1/0")
+	}
 }
 
 func envOr(key, fallback string) string {
@@ -156,16 +257,37 @@ func NewServer(cfg Config) (*Server, error) {
 	if err := os.MkdirAll(backupsDir, 0o755); err != nil {
 		return nil, fmt.Errorf("creating backups dir: %w", err)
 	}
+	if cfg.MCPEnabled {
+		if strings.TrimSpace(cfg.CLIBin) == "" {
+			cfg.CLIBin = defaultCLIBin
+		}
+		switch strings.ToLower(strings.TrimSpace(cfg.MCPRenderGPU)) {
+		case "":
+			cfg.MCPRenderGPU = "auto"
+		case "auto", "true", "false":
+			cfg.MCPRenderGPU = strings.ToLower(strings.TrimSpace(cfg.MCPRenderGPU))
+		default:
+			return nil, fmt.Errorf("invalid MCPRenderGPU %q: must be auto, true, or false", cfg.MCPRenderGPU)
+		}
+	}
 
 	s := &Server{
-		cfg:        cfg,
-		designsDir: designsDir,
-		backupsDir: backupsDir,
-		prefsPath:  filepath.Join(cfg.DataDir, "prefs.json"),
-		shaCache:   make(map[string]shaCacheEntry),
-		prefs: PrefsState{
-			Revision: 0,
-			Items:    make(map[string]string),
+		cfg:            cfg,
+		designsDir:     designsDir,
+		backupsDir:     backupsDir,
+		prefsPath:      filepath.Join(cfg.DataDir, "prefs.json"),
+		mcpTokenPath:   filepath.Join(cfg.DataDir, "mcp.token"),
+		shaCache:       make(map[string]shaCacheEntry),
+		prefs:          PrefsState{Revision: 0, Items: make(map[string]string)},
+		mcpReadyCh:     make(chan struct{}),
+		stopCh:         make(chan struct{}),
+		supervisorDone: make(chan struct{}),
+		mcpTransport: &http.Transport{
+			Proxy:                 nil,
+			MaxIdleConns:          64,
+			MaxIdleConnsPerHost:   32,
+			IdleConnTimeout:       90 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
 		},
 	}
 
@@ -177,6 +299,58 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("loading prefs: %w", err)
 	}
 
+	if !cfg.MCPEnabled {
+		close(s.supervisorDone)
+		return s, nil
+	}
+
+	if err := s.resolveOrCreateMCPToken(); err != nil {
+		return nil, err
+	}
+
+	if cfg.MCPBackendURL != "" {
+		u, err := url.Parse(cfg.MCPBackendURL)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return nil, fmt.Errorf("invalid MCPBackendURL %q", cfg.MCPBackendURL)
+		}
+		s.mcpRenderGPU = cfg.MCPRenderGPU == "true"
+		s.setMCPBackend(u, s.mcpRenderGPU, true)
+		close(s.supervisorDone)
+		return s, nil
+	}
+
+	cliPath, err := resolveExecutable(cfg.CLIBin)
+	if err != nil {
+		return nil, fmt.Errorf("MCP CLI binary %q unavailable: %w", cfg.CLIBin, err)
+	}
+	s.cfg.CLIBin = cliPath
+
+	if err := os.MkdirAll(mcpHomeDir, 0o755); err != nil {
+		return nil, fmt.Errorf("creating %s: %w", mcpHomeDir, err)
+	}
+	if err := os.MkdirAll(mcpCacheDir, 0o755); err != nil {
+		return nil, fmt.Errorf("creating %s: %w", mcpCacheDir, err)
+	}
+	if err := os.MkdirAll(mcpRuntimeDir, 0o700); err != nil {
+		return nil, fmt.Errorf("creating %s: %w", mcpRuntimeDir, err)
+	}
+	if err := os.Chmod(mcpRuntimeDir, 0o700); err != nil {
+		return nil, fmt.Errorf("chmod %s: %w", mcpRuntimeDir, err)
+	}
+
+	s.gpuStatus = probeGPUStatus(cliPath)
+	useRenderGPU := false
+	switch s.cfg.MCPRenderGPU {
+	case "true":
+		useRenderGPU = true
+	case "false":
+		useRenderGPU = false
+	case "auto":
+		useRenderGPU = probeHardwareGPU(cliPath)
+	}
+	s.setMCPBackend(nil, useRenderGPU, false)
+
+	go s.superviseMCP(useRenderGPU)
 	return s, nil
 }
 
@@ -266,6 +440,10 @@ func extractSingleSegment(r *http.Request, prefix string) (string, error) {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Path
+	if p == "/mcp" || p == "/mcp/" || strings.HasPrefix(p, "/mcp/") {
+		s.handleMCP(w, r)
+		return
+	}
 	if strings.HasPrefix(p, "/api/") {
 		s.handleAPI(w, r)
 		return
@@ -350,6 +528,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		"ok":                true,
 		"solidcraftVersion": s.upstreamVersion,
 		"designCount":       len(files),
+		"mcp":               s.mcpHealthStatus(),
 	})
 }
 
@@ -1161,6 +1340,616 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = enc.Encode(v)
 }
 
+func (s *Server) mcpHealthStatus() MCPHealthStatus {
+	s.mcpMu.RLock()
+	ready := s.mcpReady
+	renderGPU := s.mcpRenderGPU
+	s.mcpMu.RUnlock()
+
+	return MCPHealthStatus{
+		Enabled:   s.cfg.MCPEnabled,
+		Ready:     ready,
+		RenderGPU: renderGPU,
+		GPU:       s.gpuStatus,
+	}
+}
+
+func (s *Server) Close() {
+	s.closeOnce.Do(func() {
+		close(s.stopCh)
+		s.mcpMu.Lock()
+		s.mcpClosed = true
+		if !s.mcpReady {
+			close(s.mcpReadyCh)
+			s.mcpReady = false
+		}
+		s.mcpReady = false
+		s.mcpTargetURL = nil
+		s.mcpMu.Unlock()
+	})
+	<-s.supervisorDone
+	if s.mcpTransport != nil {
+		s.mcpTransport.CloseIdleConnections()
+	}
+}
+
+func (s *Server) setMCPBackend(target *url.URL, renderGPU bool, ready bool) {
+	s.mcpMu.Lock()
+	defer s.mcpMu.Unlock()
+	if s.mcpClosed {
+		return
+	}
+	s.mcpTargetURL = target
+	s.mcpRenderGPU = renderGPU
+	if ready && !s.mcpReady {
+		close(s.mcpReadyCh)
+	} else if !ready && s.mcpReady {
+		s.mcpReadyCh = make(chan struct{})
+	}
+	s.mcpReady = ready
+}
+
+func (s *Server) waitForMCPTarget(ctx context.Context, timeout time.Duration) (*url.URL, bool) {
+	deadline := time.Now().Add(timeout)
+	for {
+		s.mcpMu.RLock()
+		closed := s.mcpClosed
+		ready := s.mcpReady
+		target := s.mcpTargetURL
+		ch := s.mcpReadyCh
+		s.mcpMu.RUnlock()
+
+		if closed {
+			return nil, false
+		}
+		if ready && target != nil {
+			return target, true
+		}
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, false
+		}
+		timer := time.NewTimer(remaining)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, false
+		case <-s.stopCh:
+			timer.Stop()
+			return nil, false
+		case <-ch:
+			timer.Stop()
+		case <-timer.C:
+			return nil, false
+		}
+	}
+}
+
+func validateMCPToken(tok string) error {
+	if len(tok) < minMCPTokenLen {
+		return fmt.Errorf("MCP token must be at least %d characters", minMCPTokenLen)
+	}
+	for i := 0; i < len(tok); i++ {
+		b := tok[i]
+		if b < 0x21 || b > 0x7e {
+			return errors.New("MCP token must contain only printable ASCII characters without whitespace")
+		}
+	}
+	return nil
+}
+
+func (s *Server) resolveOrCreateMCPToken() error {
+	if s.cfg.MCPToken != "" {
+		if err := validateMCPToken(s.cfg.MCPToken); err != nil {
+			return fmt.Errorf("invalid SOLIDCRAFT_MCP_TOKEN: %w", err)
+		}
+		s.mcpToken = s.cfg.MCPToken
+		s.mcpTokenSource = "SOLIDCRAFT_MCP_TOKEN"
+		return nil
+	}
+
+	raw, err := os.ReadFile(s.mcpTokenPath)
+	if err == nil {
+		tok := strings.TrimSpace(string(raw))
+		if err := validateMCPToken(tok); err != nil {
+			return fmt.Errorf("invalid token in %s: %w", s.mcpTokenPath, err)
+		}
+		s.mcpToken = tok
+		s.mcpTokenSource = s.mcpTokenPath
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("reading %s: %w", s.mcpTokenPath, err)
+	}
+
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return fmt.Errorf("generating random MCP token: %w", err)
+	}
+	tok := hex.EncodeToString(buf[:])
+	if err := writeSecretFileAtomic(s.mcpTokenPath, []byte(tok+"\n")); err != nil {
+		return fmt.Errorf("writing %s: %w", s.mcpTokenPath, err)
+	}
+	s.mcpToken = tok
+	s.mcpTokenSource = s.mcpTokenPath
+	log.Printf("generated MCP bearer token at %s", s.mcpTokenPath)
+	return nil
+}
+
+func writeSecretFileAtomic(targetPath string, content []byte) error {
+	dir := filepath.Dir(targetPath)
+	tmp, err := os.CreateTemp(dir, ".mcp.token-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(content); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func resolveExecutable(bin string) (string, error) {
+	if strings.ContainsRune(bin, os.PathSeparator) {
+		info, err := os.Stat(bin)
+		if err != nil {
+			return "", err
+		}
+		if info.IsDir() {
+			return "", errors.New("path is a directory")
+		}
+		if info.Mode().Perm()&0o111 == 0 {
+			return "", errors.New("file is not executable")
+		}
+		return filepath.Abs(bin)
+	}
+	return exec.LookPath(bin)
+}
+
+func upsertEnv(base []string, overrides map[string]string) []string {
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok {
+			if _, replaced := overrides[k]; replaced {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	keys := make([]string, 0, len(overrides))
+	for k := range overrides {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		out = append(out, k+"="+overrides[k])
+	}
+	return out
+}
+
+func probeGPUStatus(cliPath string) *GPUStatus {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, cliPath, "gpu")
+	cmd.Env = upsertEnv(os.Environ(), map[string]string{
+		"HOME":            mcpHomeDir,
+		"XDG_CACHE_HOME":  mcpCacheDir,
+		"XDG_RUNTIME_DIR": mcpRuntimeDir,
+	})
+	var stdout, stderr bytesOutBuffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+
+	var parsed struct {
+		Policy   string `json:"policy"`
+		LandsOn  string `json:"lands_on"`
+		Renderer string `json:"renderer"`
+		Chosen   any    `json:"chosen"`
+	}
+	if jErr := json.Unmarshal(stdout.Bytes(), &parsed); jErr == nil && parsed.LandsOn != "" {
+		return &GPUStatus{
+			Policy:   parsed.Policy,
+			LandsOn:  parsed.LandsOn,
+			Renderer: parsed.Renderer,
+			Chosen:   parsed.Chosen,
+		}
+	}
+	if err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return &GPUStatus{Error: msg}
+	}
+	return &GPUStatus{Error: "unexpected solidcraft-cli gpu output"}
+}
+
+type bytesOutBuffer struct {
+	b []byte
+}
+
+func (b *bytesOutBuffer) Write(p []byte) (int, error) {
+	if len(b.b) < 256*1024 {
+		remain := 256*1024 - len(b.b)
+		if len(p) > remain {
+			b.b = append(b.b, p[:remain]...)
+		} else {
+			b.b = append(b.b, p...)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *bytesOutBuffer) Bytes() []byte {
+	return b.b
+}
+
+func (b *bytesOutBuffer) String() string {
+	return string(b.b)
+}
+
+func probeHardwareGPU(cliPath string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, cliPath, "gpu", "--policy", "hardware")
+	cmd.Env = upsertEnv(os.Environ(), map[string]string{
+		"HOME":            mcpHomeDir,
+		"XDG_CACHE_HOME":  mcpCacheDir,
+		"XDG_RUNTIME_DIR": mcpRuntimeDir,
+	})
+	return cmd.Run() == nil
+}
+
+func allocateLoopbackPort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer ln.Close()
+	addr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		return 0, errors.New("unexpected non-TCP listener address")
+	}
+	return addr.Port, nil
+}
+
+func scrubSecret(line, secret string) string {
+	if secret == "" {
+		return line
+	}
+	return strings.ReplaceAll(line, secret, "[REDACTED]")
+}
+
+func (s *Server) pipeProcessLogs(prefix string, r io.ReadCloser, wg *sync.WaitGroup) {
+	defer wg.Done()
+	defer r.Close()
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 4096), 1024*1024)
+	for scanner.Scan() {
+		log.Printf("%s %s", prefix, scrubSecret(scanner.Text(), s.mcpToken))
+	}
+}
+
+func terminateProcess(cmd *exec.Cmd, waitCh <-chan error) {
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+	}
+	select {
+	case <-waitCh:
+	case <-time.After(5 * time.Second):
+		if cmd != nil && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		<-waitCh
+	}
+}
+
+func (s *Server) superviseMCP(initialRenderGPU bool) {
+	defer close(s.supervisorDone)
+
+	useRenderGPU := initialRenderGPU
+	backoff := 500 * time.Millisecond
+
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		default:
+		}
+
+		port, err := allocateLoopbackPort()
+		if err != nil {
+			log.Printf("[solidcraft-mcp] failed allocating loopback port: %v", err)
+			if !s.sleepOrStop(backoff) {
+				return
+			}
+			backoff = nextBackoff(backoff)
+			continue
+		}
+
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
+		targetURL := &url.URL{Scheme: "http", Host: addr}
+
+		args := []string{
+			"mcp",
+			"--headless",
+			"--allow-path", s.designsDir,
+			"--require-allow-path",
+			"--http", addr,
+		}
+		if useRenderGPU {
+			args = append(args, "--render-gpu")
+		}
+		if s.cfg.MCPSessionDesigns {
+			args = append(args, "--http-session-designs")
+		}
+		if s.cfg.MCPCompact {
+			args = append(args, "--compact")
+		}
+
+		cmd := exec.Command(s.cfg.CLIBin, args...)
+		cmd.Dir = s.designsDir
+		cmd.Env = upsertEnv(os.Environ(), map[string]string{
+			"SOLIDCRAFT_MCP_TOKEN": s.mcpToken,
+			"HOME":                 mcpHomeDir,
+			"XDG_CACHE_HOME":       mcpCacheDir,
+			"XDG_RUNTIME_DIR":      mcpRuntimeDir,
+		})
+
+		stdoutPipe, err := cmd.StdoutPipe()
+		if err != nil {
+			log.Printf("[solidcraft-mcp] stdout pipe error: %v", err)
+			if !s.sleepOrStop(backoff) {
+				return
+			}
+			backoff = nextBackoff(backoff)
+			continue
+		}
+		stderrPipe, err := cmd.StderrPipe()
+		if err != nil {
+			log.Printf("[solidcraft-mcp] stderr pipe error: %v", err)
+			if !s.sleepOrStop(backoff) {
+				return
+			}
+			backoff = nextBackoff(backoff)
+			continue
+		}
+
+		if err := cmd.Start(); err != nil {
+			log.Printf("[solidcraft-mcp] failed to start %s: %v", s.cfg.CLIBin, err)
+			s.setMCPBackend(nil, useRenderGPU, false)
+			if s.cfg.MCPRenderGPU == "auto" && useRenderGPU {
+				log.Printf("[solidcraft-mcp] retrying without --render-gpu (CPU fallback)")
+				useRenderGPU = false
+				continue
+			}
+			if !s.sleepOrStop(backoff) {
+				return
+			}
+			backoff = nextBackoff(backoff)
+			continue
+		}
+
+		var pipeWG sync.WaitGroup
+		pipeWG.Add(2)
+		go s.pipeProcessLogs("[solidcraft-mcp]", stdoutPipe, &pipeWG)
+		go s.pipeProcessLogs("[solidcraft-mcp]", stderrPipe, &pipeWG)
+
+		waitCh := make(chan error, 1)
+		go func() {
+			pipeWG.Wait()
+			waitCh <- cmd.Wait()
+		}()
+
+		becameReady := false
+		earlyExit := false
+		var exitErr error
+
+		for !becameReady {
+			select {
+			case <-s.stopCh:
+				terminateProcess(cmd, waitCh)
+				s.setMCPBackend(nil, useRenderGPU, false)
+				return
+			case exitErr = <-waitCh:
+				earlyExit = true
+			default:
+			}
+			if earlyExit {
+				break
+			}
+
+			conn, dialErr := net.DialTimeout("tcp", addr, 150*time.Millisecond)
+			if dialErr == nil {
+				_ = conn.Close()
+				becameReady = true
+				backoff = 500 * time.Millisecond
+				s.setMCPBackend(targetURL, useRenderGPU, true)
+				log.Printf("[solidcraft-mcp] ready on http://%s/mcp (designs=%s render_gpu=%v)", addr, s.designsDir, useRenderGPU)
+				break
+			}
+
+			if !s.sleepOrStop(50 * time.Millisecond) {
+				terminateProcess(cmd, waitCh)
+				s.setMCPBackend(nil, useRenderGPU, false)
+				return
+			}
+		}
+
+		if earlyExit {
+			s.setMCPBackend(nil, useRenderGPU, false)
+			if s.cfg.MCPRenderGPU == "auto" && useRenderGPU {
+				log.Printf("[solidcraft-mcp] exited before readiness with --render-gpu (%v); falling back to CPU rendering", exitErr)
+				useRenderGPU = false
+				continue
+			}
+			log.Printf("[solidcraft-mcp] exited before readiness (%v); restarting in %s", exitErr, backoff)
+			if !s.sleepOrStop(backoff) {
+				return
+			}
+			backoff = nextBackoff(backoff)
+			continue
+		}
+
+		select {
+		case <-s.stopCh:
+			terminateProcess(cmd, waitCh)
+			s.setMCPBackend(nil, useRenderGPU, false)
+			return
+		case exitErr = <-waitCh:
+			s.setMCPBackend(nil, useRenderGPU, false)
+			log.Printf("[solidcraft-mcp] exited unexpectedly (%v); restarting in %s", exitErr, backoff)
+			if !s.sleepOrStop(backoff) {
+				return
+			}
+			backoff = nextBackoff(backoff)
+		}
+	}
+}
+
+func (s *Server) sleepOrStop(d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-s.stopCh:
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func nextBackoff(d time.Duration) time.Duration {
+	d *= 2
+	if d > 5*time.Second {
+		return 5 * time.Second
+	}
+	return d
+}
+
+func constantTimeTokenMatch(given, expected string) bool {
+	if given == "" || expected == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(given), []byte(expected)) == 1
+}
+
+func parseBearerHeader(authHeader string) (string, bool) {
+	parts := strings.Fields(strings.TrimSpace(authHeader))
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+		return "", false
+	}
+	return parts[1], true
+}
+
+func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.MCPEnabled {
+		http.NotFound(w, r)
+		return
+	}
+
+	escapedPath := r.URL.EscapedPath()
+	authorized := false
+
+	switch {
+	case escapedPath == "/mcp" || escapedPath == "/mcp/":
+		tok, ok := parseBearerHeader(r.Header.Get("Authorization"))
+		authorized = ok && constantTimeTokenMatch(tok, s.mcpToken)
+
+	case strings.HasPrefix(escapedPath, "/mcp/"):
+		rawTail := strings.TrimPrefix(escapedPath, "/mcp/")
+		if rawTail == "" {
+			tok, ok := parseBearerHeader(r.Header.Get("Authorization"))
+			authorized = ok && constantTimeTokenMatch(tok, s.mcpToken)
+			break
+		}
+		lowerTail := strings.ToLower(rawTail)
+		if strings.Contains(rawTail, "/") || strings.Contains(lowerTail, "%2f") || strings.Contains(lowerTail, "%5c") {
+			http.NotFound(w, r)
+			return
+		}
+		urlTok, err := url.PathUnescape(rawTail)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		authorized = constantTimeTokenMatch(urlTok, s.mcpToken)
+		if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); authHdr != "" {
+			hdrTok, ok := parseBearerHeader(authHdr)
+			authorized = authorized && ok && constantTimeTokenMatch(hdrTok, s.mcpToken)
+		}
+
+	default:
+		http.NotFound(w, r)
+		return
+	}
+
+	if !authorized {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="SolidCraft MCP"`)
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+
+	targetURL, ok := s.waitForMCPTarget(r.Context(), 10*time.Second)
+	if !ok {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "MCP backend is starting or unavailable"})
+		return
+	}
+
+	proxy := &httputil.ReverseProxy{
+		Transport:     s.mcpTransport,
+		FlushInterval: -1,
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(targetURL)
+			pr.Out.URL.Path = "/mcp"
+			pr.Out.URL.RawPath = ""
+			pr.Out.Host = targetURL.Host
+			pr.Out.Header.Del("Origin")
+			pr.Out.Header.Set("Authorization", "Bearer "+s.mcpToken)
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			resp.Header.Set("Cache-Control", "no-store")
+			resp.Header.Set("X-Content-Type-Options", "nosniff")
+			return nil
+		},
+		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, err error) {
+			if errors.Is(err, context.Canceled) {
+				return
+			}
+			log.Printf("[mcp-proxy] upstream error: %v", err)
+			writeJSON(rw, http.StatusBadGateway, map[string]string{"error": "MCP backend request failed"})
+		},
+	}
+	proxy.ServeHTTP(w, r)
+}
+
 func main() {
 	cfg, err := loadConfig()
 	if err != nil {
@@ -1170,12 +1959,51 @@ func main() {
 	if err != nil {
 		log.Fatalf("startup error: %v", err)
 	}
-	log.Printf("solidcraft-server listening on %s (site=%s data=%s max_backups=%d upstream=%s)",
-		cfg.ListenAddr, cfg.SiteDir, cfg.DataDir, cfg.MaxBackups, srv.upstreamVersion)
+	defer srv.Close()
+
+	gpuDesc := "none"
+	if srv.gpuStatus != nil {
+		if srv.gpuStatus.Error != "" {
+			gpuDesc = "error:" + srv.gpuStatus.Error
+		} else if srv.gpuStatus.LandsOn != "" {
+			gpuDesc = srv.gpuStatus.LandsOn
+		}
+	}
+	tokenSource := srv.mcpTokenSource
+	if !cfg.MCPEnabled {
+		tokenSource = "disabled"
+	}
+
+	log.Printf("solidcraft-server listening on %s (site=%s data=%s max_backups=%d upstream=%s mcp_enabled=%v mcp_render_gpu=%s mcp_token_source=%s gpu=%s)",
+		cfg.ListenAddr, cfg.SiteDir, cfg.DataDir, cfg.MaxBackups, srv.upstreamVersion, cfg.MCPEnabled, cfg.MCPRenderGPU, tokenSource, gpuDesc)
+
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv,
 		ReadHeaderTimeout: 15 * time.Second,
 	}
-	log.Fatal(httpSrv.ListenAndServe())
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- httpSrv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serveErr:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+	case <-sigCtx.Done():
+		log.Printf("shutdown signal received; stopping HTTP server and MCP backend")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = httpSrv.Shutdown(shutdownCtx)
+		cancel()
+		srv.Close()
+		if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+	}
 }

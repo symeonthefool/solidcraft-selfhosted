@@ -369,3 +369,249 @@ func TestPrefsRevisioningAndStaticHeaders(t *testing.T) {
 		t.Fatalf("gzipped wasm body mismatch: len=%d err=%v", len(uncompressed), err)
 	}
 }
+
+func makeMinimalSite(t *testing.T) string {
+	t.Helper()
+	siteDir := t.TempDir()
+	for name, content := range map[string]string{
+		"upstream-version.txt": "0.67.1\n",
+		"index.html":           "<!doctype html><html><body>SolidCraft</body></html>",
+		"sw.js":                "// sw",
+		"build.json":           `{"version":"0.67.1-deadbeef","files":[]}`,
+	} {
+		if err := os.WriteFile(filepath.Join(siteDir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return siteDir
+}
+
+func TestMCPTokenGenerationPersistenceAndValidation(t *testing.T) {
+	siteDir := makeMinimalSite(t)
+	dataDir := t.TempDir()
+
+	// Mock backend URL avoids needing the real solidcraft-cli binary in Go unit tests.
+	mockBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer mockBackend.Close()
+
+	// Invalid explicit tokens must fail fast.
+	for _, bad := range []string{"short", "has space 0123456789"} {
+		_, err := NewServer(Config{
+			SiteDir:       siteDir,
+			DataDir:       dataDir,
+			MaxBackups:    5,
+			MaxFileBytes:  16 << 20,
+			MCPEnabled:    true,
+			MCPToken:      bad,
+			MCPBackendURL: mockBackend.URL,
+		})
+		if err == nil {
+			t.Fatalf("expected error for invalid MCPToken %q", bad)
+		}
+	}
+
+	// Auto-generated token should be created with 0600 permissions and reused across restarts.
+	srv1, err := NewServer(Config{
+		SiteDir:       siteDir,
+		DataDir:       dataDir,
+		MaxBackups:    5,
+		MaxFileBytes:  16 << 20,
+		MCPEnabled:    true,
+		MCPBackendURL: mockBackend.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewServer 1: %v", err)
+	}
+	defer srv1.Close()
+
+	tokenPath := filepath.Join(dataDir, "mcp.token")
+	info, err := os.Stat(tokenPath)
+	if err != nil {
+		t.Fatalf("stat %s: %v", tokenPath, err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("mcp.token permissions = %o, want 0600", perm)
+	}
+	if len(srv1.mcpToken) != 64 {
+		t.Fatalf("generated token length = %d, want 64 hex chars", len(srv1.mcpToken))
+	}
+
+	srv2, err := NewServer(Config{
+		SiteDir:       siteDir,
+		DataDir:       dataDir,
+		MaxBackups:    5,
+		MaxFileBytes:  16 << 20,
+		MCPEnabled:    true,
+		MCPBackendURL: mockBackend.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewServer 2: %v", err)
+	}
+	defer srv2.Close()
+
+	if srv2.mcpToken != srv1.mcpToken {
+		t.Fatalf("token not persisted across restarts: %q != %q", srv2.mcpToken, srv1.mcpToken)
+	}
+}
+
+func TestMCPAuthAndReverseProxy(t *testing.T) {
+	siteDir := makeMinimalSite(t)
+	dataDir := t.TempDir()
+	const expectedToken = "test-mcp-token-0123456789abcdef"
+
+	type observedReq struct {
+		Method    string
+		Path      string
+		Host      string
+		Origin    string
+		Auth      string
+		SessionID string
+		Body      string
+	}
+	var lastReq observedReq
+
+	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		lastReq = observedReq{
+			Method:    r.Method,
+			Path:      r.URL.Path,
+			Host:      r.Host,
+			Origin:    r.Header.Get("Origin"),
+			Auth:      r.Header.Get("Authorization"),
+			SessionID: r.Header.Get("Mcp-Session-Id"),
+			Body:      string(bodyBytes),
+		}
+		if r.URL.Path != "/mcp" {
+			http.Error(w, "bad path", http.StatusNotFound)
+			return
+		}
+		if r.Header.Get("Origin") != "" {
+			http.Error(w, "non-loopback origin leaked", http.StatusForbidden)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+expectedToken {
+			http.Error(w, "unauthorized upstream", http.StatusUnauthorized)
+			return
+		}
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Mcp-Session-Id", "sess-abc-123")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`))
+	}))
+	defer mockUpstream.Close()
+
+	srv, err := NewServer(Config{
+		SiteDir:       siteDir,
+		DataDir:       dataDir,
+		MaxBackups:    5,
+		MaxFileBytes:  16 << 20,
+		MCPEnabled:    true,
+		MCPToken:      expectedToken,
+		MCPBackendURL: mockUpstream.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	client := ts.Client()
+
+	// 1. /api/healthz shows mcp enabled & ready without exposing token
+	resp, err := client.Get(ts.URL + "/api/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hzRaw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if strings.Contains(string(hzRaw), expectedToken) {
+		t.Fatalf("/api/healthz leaked MCP token: %s", string(hzRaw))
+	}
+	var hz struct {
+		OK  bool            `json:"ok"`
+		MCP MCPHealthStatus `json:"mcp"`
+	}
+	if err := json.Unmarshal(hzRaw, &hz); err != nil {
+		t.Fatal(err)
+	}
+	if !hz.OK || !hz.MCP.Enabled || !hz.MCP.Ready {
+		t.Fatalf("unexpected healthz mcp block: %+v", hz)
+	}
+
+	// 2. Unauthenticated or wrong-token requests fail with 401; multi-segment returns 404
+	for _, tc := range []struct {
+		path   string
+		auth   string
+		status int
+	}{
+		{"/mcp", "", http.StatusUnauthorized},
+		{"/mcp", "Bearer wrong-token-0123456789", http.StatusUnauthorized},
+		{"/mcp/wrong-token-0123456789", "", http.StatusUnauthorized},
+		{"/mcp/" + expectedToken, "Bearer wrong-token-0123456789", http.StatusUnauthorized},
+		{"/mcp/" + expectedToken + "/extra", "", http.StatusNotFound},
+	} {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+tc.path, strings.NewReader(`{}`))
+		if tc.auth != "" {
+			req.Header.Set("Authorization", tc.auth)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.status {
+			t.Fatalf("POST %s (auth=%q) status = %d, want %d", tc.path, tc.auth, resp.StatusCode, tc.status)
+		}
+	}
+
+	upstreamURL, _ := url.Parse(mockUpstream.URL)
+
+	// 3. Valid Bearer auth on /mcp strips remote Origin, sets loopback Host, preserves Mcp-Session-Id
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"method":"initialize"}`))
+	req.Header.Set("Authorization", "Bearer "+expectedToken)
+	req.Header.Set("Origin", "https://cad.example.com")
+	req.Header.Set("Mcp-Session-Id", "sess-initial")
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /mcp status = %d, want 200", resp.StatusCode)
+	}
+	if resp.Header.Get("Mcp-Session-Id") != "sess-abc-123" {
+		t.Fatalf("missing proxied Mcp-Session-Id header: %v", resp.Header)
+	}
+	if lastReq.Host != upstreamURL.Host || lastReq.Origin != "" || lastReq.Path != "/mcp" {
+		t.Fatalf("unexpected proxied request metadata: %+v (want host=%s)", lastReq, upstreamURL.Host)
+	}
+
+	// 4. Valid URL-token auth on /mcp/<token> works for both POST and DELETE without client Authorization header
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/mcp/"+expectedToken, strings.NewReader(`{"method":"tools/call"}`))
+	req.Header.Set("Mcp-Session-Id", "sess-abc-123")
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || lastReq.SessionID != "sess-abc-123" {
+		t.Fatalf("POST /mcp/<token> failed: status=%d lastReq=%+v", resp.StatusCode, lastReq)
+	}
+
+	req, _ = http.NewRequest(http.MethodDelete, ts.URL+"/mcp/"+expectedToken, nil)
+	req.Header.Set("Mcp-Session-Id", "sess-abc-123")
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent || lastReq.Method != http.MethodDelete {
+		t.Fatalf("DELETE /mcp/<token> failed: status=%d lastReq=%+v", resp.StatusCode, lastReq)
+	}
+}

@@ -19,7 +19,7 @@ import (
 const (
 	buildMarker      = "/* @build */"
 	syncImportStmt   = "import './solidcraft-sync.js';"
-	swAPIBypassLine  = `  if (request.url.split(/[?#]/)[0].startsWith(url("api/"))) return;`
+	swAPIBypassLine  = `  const reqPath = request.url.split(/[?#]/)[0]; if (reqPath.startsWith(url("api/")) || reqPath === url("mcp") || reqPath.startsWith(url("mcp/"))) return;`
 	swFetchAnchor    = "const request = event.request;"
 	syncScriptTarget = "solidcraft-sync.js"
 	upstreamVerFile  = "upstream-version.txt"
@@ -166,7 +166,7 @@ func patchIndexHTML(html string) (string, error) {
 }
 
 func patchServiceWorker(sw string, newVersion string, manifestJSON []byte) (string, error) {
-	if !strings.Contains(sw, `startsWith(url("api/"))`) {
+	if !strings.Contains(sw, `startsWith(url("mcp/"))`) {
 		anchorIdx := strings.Index(sw, swFetchAnchor)
 		if anchorIdx == -1 {
 			return "", fmt.Errorf("expected fetch anchor %q not found in sw.js", swFetchAnchor)

@@ -90,8 +90,10 @@ self.addEventListener("fetch", (event) => {
 		t.Fatal(err)
 	}
 	patchedSW := string(patchedSWBytes)
-	if !strings.Contains(patchedSW, `if (request.url.split(/[?#]/)[0].startsWith(url("api/"))) return;`) {
-		t.Fatalf("sw.js missing api/ bypass:\n%s", patchedSW)
+	if !strings.Contains(patchedSW, `reqPath.startsWith(url("api/"))`) ||
+		!strings.Contains(patchedSW, `reqPath === url("mcp")`) ||
+		!strings.Contains(patchedSW, `reqPath.startsWith(url("mcp/"))`) {
+		t.Fatalf("sw.js missing api/ or mcp bypass:\n%s", patchedSW)
 	}
 
 	// Verify build.json digests match actual files on disk and exclude fonts/ & upstream-version.txt

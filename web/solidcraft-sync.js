@@ -35,9 +35,12 @@ function isSyncableUserFile(name) {
     const code = name.charCodeAt(i);
     if (code < 0x20 || code === 0x7f) return false;
   }
-  if (RESERVED_FILES.has(name)) return false;
-  if (name.startsWith("keep-")) return false;
-  if (name.endsWith(".crswap") || name.endsWith(".tmp") || name.endsWith(".base.sc")) return false;
+  const lower = name.toLowerCase();
+  if (RESERVED_FILES.has(lower)) return false;
+  if (lower.startsWith("keep-")) return false;
+  if (lower.endsWith(".crswap") || lower.endsWith(".tmp") || lower.endsWith(".bak") || lower.endsWith(".base.sc")) {
+    return false;
+  }
   return true;
 }
 
@@ -119,11 +122,11 @@ function isActivelyWriting(name) {
 
 const serverShas = new Map();
 let currentPrefsRevision = 0;
-let internalWriteDepth = 0;
 let prefsTimer = null;
 let reloadBannerEl = null;
 let toastTimer = null;
 let bootstrapDone = false;
+let initialSyncCompleted = false;
 
 function apiUrl(relPath) {
   return new URL(relPath, document.baseURI || window.location.href).href;
@@ -162,6 +165,8 @@ function safeRemoveItem(key) {
     origRemoveItem.call(ls, key);
   } catch {}
 }
+
+currentPrefsRevision = Number(safeGetItem(PREFS_REV_STORAGE_KEY)) || 0;
 
 function loadManifest() {
   try {
@@ -308,23 +313,18 @@ function schedulePrefsPush() {
 }
 
 async function writeOpfsRaw(dirHandle, name, bytes) {
-  internalWriteDepth++;
+  const fileHandle = await origGetFileHandle.call(dirHandle, name, { create: true });
+  const stream = await origCreateWritable.call(fileHandle);
   try {
-    const fileHandle = await origGetFileHandle.call(dirHandle, name, { create: true });
-    const stream = await origCreateWritable.call(fileHandle);
-    try {
-      await stream.write(bytes);
-      await origStreamClose.call(stream);
-    } catch (err) {
-      if (origStreamAbort) {
-        try {
-          await origStreamAbort.call(stream);
-        } catch {}
-      }
-      throw err;
+    await stream.write(bytes);
+    await origStreamClose.call(stream);
+  } catch (err) {
+    if (origStreamAbort) {
+      try {
+        await origStreamAbort.call(stream);
+      } catch {}
     }
-  } finally {
-    internalWriteDepth--;
+    throw err;
   }
 }
 
@@ -436,8 +436,10 @@ function showReloadBanner(message, options = {}) {
     openBtn.addEventListener("click", async () => {
       openBtn.disabled = true;
       try {
-        await options.onOpen();
-        dismissReloadBanner();
+        const res = await options.onOpen({ openBtn });
+        if (res !== false) {
+          dismissReloadBanner();
+        }
       } catch (err) {
         console.warn("[solidcraft-sync] live open failed, reloading page:", err);
         window.location.reload();
@@ -503,6 +505,34 @@ async function fetchStateWithTimeout(timeoutMs) {
   }
 }
 
+function prefsItemsEqual(a, b) {
+  for (const key of SYNCED_PREF_KEYS) {
+    const va = Object.prototype.hasOwnProperty.call(a, key) ? a[key] : null;
+    const vb = Object.prototype.hasOwnProperty.call(b, key) ? b[key] : null;
+    if (va !== vb) return false;
+  }
+  return true;
+}
+
+async function reconcilePrefsOnConnect(serverPrefs, emitStorageEvents) {
+  if (!serverPrefs || typeof serverPrefs.revision !== "number") return;
+  if (serverPrefs.revision > currentPrefsRevision) {
+    applyServerPrefs(serverPrefs, emitStorageEvents);
+    return;
+  }
+  const localItems = collectLocalSyncedPrefs();
+  const serverItems = serverPrefs.items && typeof serverPrefs.items === "object" ? serverPrefs.items : {};
+  if (!prefsItemsEqual(localItems, serverItems) && (Object.keys(localItems).length > 0 || serverPrefs.revision > 0)) {
+    await pushPrefsToServer(false);
+  } else {
+    currentPrefsRevision = serverPrefs.revision;
+    safeSetItem(PREFS_REV_STORAGE_KEY, String(serverPrefs.revision));
+    applyLoadingToneFromLocalStorage();
+  }
+}
+
+const ZERO_SHA256 = "0".repeat(64);
+
 async function syncOpfsOnBootstrap(stateFiles) {
   const dir = await origGetDirectory.call(navigator.storage);
   rootDirs.add(dir);
@@ -528,28 +558,76 @@ async function syncOpfsOnBootstrap(stateFiles) {
 
   serverShas.clear();
   const serverFileNames = new Set();
+  const pulledUpdated = [];
+  const pulledDeleted = [];
+
   for (const entry of stateFiles) {
     if (!entry || !isSyncableUserFile(entry.name)) continue;
     serverFileNames.add(entry.name);
-    serverShas.set(entry.name, entry.sha256);
+    if (isActivelyWriting(entry.name)) continue;
 
     const local = localFiles.get(entry.name);
-    if (!local || local.sha !== entry.sha256) {
+    const hasPrev = Object.prototype.hasOwnProperty.call(manifest, entry.name);
+    const prevSha = hasPrev ? manifest[entry.name] : null;
+
+    if (!local) {
       const bytes = await fetchDesignBytes(entry.name);
       await writeOpfsRaw(dir, entry.name, bytes);
+      const actualSha = await sha256Hex(bytes);
+      serverShas.set(entry.name, actualSha);
+      manifest[entry.name] = actualSha;
+      pulledUpdated.push(entry.name);
+      continue;
     }
-    manifest[entry.name] = entry.sha256;
+
+    if (local.sha === entry.sha256) {
+      serverShas.set(entry.name, entry.sha256);
+      manifest[entry.name] = entry.sha256;
+      continue;
+    }
+
+    if (hasPrev && prevSha === local.sha) {
+      const bytes = await fetchDesignBytes(entry.name);
+      await writeOpfsRaw(dir, entry.name, bytes);
+      const actualSha = await sha256Hex(bytes);
+      serverShas.set(entry.name, actualSha);
+      manifest[entry.name] = actualSha;
+      pulledUpdated.push(entry.name);
+      continue;
+    }
+
+    // Local copy was edited offline (or pre-existing unsynced local file differs from server).
+    // If server also changed (or never tracked), sending prevSha || ZERO_SHA preserves server's version as a conflict copy.
+    const file = await local.handle.getFile();
+    const localBytes = await file.arrayBuffer();
+    const uploaded = await uploadDesignBytes(entry.name, localBytes, prevSha || ZERO_SHA);
+    serverShas.set(entry.name, uploaded.sha256);
+    manifest[entry.name] = uploaded.sha256;
+    if (uploaded.conflictCopy) {
+      try {
+        const conflictBytes = await fetchDesignBytes(uploaded.conflictCopy);
+        await writeOpfsRaw(dir, uploaded.conflictCopy, conflictBytes);
+        const conflictSha = await sha256Hex(conflictBytes);
+        serverShas.set(uploaded.conflictCopy, conflictSha);
+        manifest[uploaded.conflictCopy] = conflictSha;
+        pulledUpdated.push(uploaded.conflictCopy);
+      } catch (err) {
+        console.warn("[solidcraft-sync] failed pulling bootstrap conflict copy:", err);
+      }
+    }
   }
 
   // Handle files present in local OPFS that are not on the server.
   for (const [name, local] of localFiles.entries()) {
-    if (serverFileNames.has(name)) continue;
-    if (Object.prototype.hasOwnProperty.call(manifest, name)) {
-      // Previously synced, deleted or renamed on another device.
+    if (serverFileNames.has(name) || isActivelyWriting(name)) continue;
+    const hasPrev = Object.prototype.hasOwnProperty.call(manifest, name);
+    if (hasPrev && manifest[name] === local.sha) {
+      // Previously synced and unmodified locally; deleted or renamed on another device.
       await removeOpfsRaw(dir, name);
       delete manifest[name];
+      pulledDeleted.push(name);
     } else {
-      // Pre-existing or offline-created local file: upload to server.
+      // Pre-existing or offline-created/modified local file: upload to server.
       const file = await local.handle.getFile();
       const bytes = await file.arrayBuffer();
       const uploaded = await uploadDesignBytes(name, bytes, "");
@@ -559,16 +637,17 @@ async function syncOpfsOnBootstrap(stateFiles) {
   }
 
   for (const name of Object.keys(manifest)) {
-    if (!serverShas.has(name)) {
+    if (!serverShas.has(name) && !isActivelyWriting(name)) {
       delete manifest[name];
     }
   }
   saveManifest(manifest);
+  return { pulledUpdated, pulledDeleted };
 }
 
 async function syncLocalStorageFilesOnBootstrap(stateFiles) {
   const ls = getLocalStorage();
-  if (!ls) return;
+  if (!ls) return { pulledUpdated: [], pulledDeleted: [] };
 
   const manifest = loadManifest();
   const localFiles = new Map();
@@ -586,24 +665,68 @@ async function syncLocalStorageFilesOnBootstrap(stateFiles) {
 
   serverShas.clear();
   const serverNames = new Set();
+  const pulledUpdated = [];
+  const pulledDeleted = [];
+
   for (const entry of stateFiles) {
     if (!entry || !isSyncableUserFile(entry.name)) continue;
     serverNames.add(entry.name);
-    serverShas.set(entry.name, entry.sha256);
+    if (isActivelyWriting(entry.name)) continue;
 
     const local = localFiles.get(entry.name);
-    if (!local || local.sha !== entry.sha256) {
+    const hasPrev = Object.prototype.hasOwnProperty.call(manifest, entry.name);
+    const prevSha = hasPrev ? manifest[entry.name] : null;
+
+    if (!local) {
       const bytes = await fetchDesignBytes(entry.name);
       safeSetItem(`${LOCAL_FILE_PREFIX}${entry.name}`, encodeLocalStorageFile(bytes));
+      const actualSha = await sha256Hex(bytes);
+      serverShas.set(entry.name, actualSha);
+      manifest[entry.name] = actualSha;
+      pulledUpdated.push(entry.name);
+      continue;
     }
-    manifest[entry.name] = entry.sha256;
+
+    if (local.sha === entry.sha256) {
+      serverShas.set(entry.name, entry.sha256);
+      manifest[entry.name] = entry.sha256;
+      continue;
+    }
+
+    if (hasPrev && prevSha === local.sha) {
+      const bytes = await fetchDesignBytes(entry.name);
+      safeSetItem(`${LOCAL_FILE_PREFIX}${entry.name}`, encodeLocalStorageFile(bytes));
+      const actualSha = await sha256Hex(bytes);
+      serverShas.set(entry.name, actualSha);
+      manifest[entry.name] = actualSha;
+      pulledUpdated.push(entry.name);
+      continue;
+    }
+
+    const uploaded = await uploadDesignBytes(entry.name, local.bytes, prevSha || ZERO_SHA256);
+    serverShas.set(entry.name, uploaded.sha256);
+    manifest[entry.name] = uploaded.sha256;
+    if (uploaded.conflictCopy) {
+      try {
+        const conflictBytes = await fetchDesignBytes(uploaded.conflictCopy);
+        safeSetItem(`${LOCAL_FILE_PREFIX}${uploaded.conflictCopy}`, encodeLocalStorageFile(conflictBytes));
+        const conflictSha = await sha256Hex(conflictBytes);
+        serverShas.set(uploaded.conflictCopy, conflictSha);
+        manifest[uploaded.conflictCopy] = conflictSha;
+        pulledUpdated.push(uploaded.conflictCopy);
+      } catch (err) {
+        console.warn("[solidcraft-sync] failed pulling bootstrap conflict copy:", err);
+      }
+    }
   }
 
   for (const [name, local] of localFiles.entries()) {
-    if (serverNames.has(name)) continue;
-    if (Object.prototype.hasOwnProperty.call(manifest, name)) {
+    if (serverNames.has(name) || isActivelyWriting(name)) continue;
+    const hasPrev = Object.prototype.hasOwnProperty.call(manifest, name);
+    if (hasPrev && manifest[name] === local.sha) {
       safeRemoveItem(`${LOCAL_FILE_PREFIX}${name}`);
       delete manifest[name];
+      pulledDeleted.push(name);
     } else {
       const uploaded = await uploadDesignBytes(name, local.bytes, "");
       serverShas.set(name, uploaded.sha256);
@@ -612,11 +735,12 @@ async function syncLocalStorageFilesOnBootstrap(stateFiles) {
   }
 
   for (const name of Object.keys(manifest)) {
-    if (!serverShas.has(name)) {
+    if (!serverShas.has(name) && !isActivelyWriting(name)) {
       delete manifest[name];
     }
   }
   saveManifest(manifest);
+  return { pulledUpdated, pulledDeleted };
 }
 
 let filesSyncPromise = null;
@@ -625,16 +749,7 @@ async function bootstrapPrefsAndStartFileSync() {
   let stateFiles = [];
   try {
     const state = await fetchStateWithTimeout(BOOTSTRAP_TIMEOUT_MS);
-    if (state.prefs && typeof state.prefs.revision === "number") {
-      if (state.prefs.revision > 0) {
-        applyServerPrefs(state.prefs, false);
-      } else {
-        const localItems = collectLocalSyncedPrefs();
-        if (Object.keys(localItems).length > 0) {
-          await pushPrefsToServer(false);
-        }
-      }
-    }
+    await reconcilePrefsOnConnect(state.prefs, false);
     stateFiles = Array.isArray(state.files) ? state.files : [];
   } catch (err) {
     console.warn("[solidcraft-sync] startup state fetch skipped (offline or timeout):", err);
@@ -646,6 +761,9 @@ async function bootstrapPrefsAndStartFileSync() {
     ? syncOpfsOnBootstrap(stateFiles)
     : syncLocalStorageFilesOnBootstrap(stateFiles)
   )
+    .then(() => {
+      initialSyncCompleted = true;
+    })
     .catch((err) => {
       console.warn("[solidcraft-sync] startup file sync skipped:", err);
     })
@@ -753,7 +871,7 @@ function installHooks() {
 
     FileSystemDirectoryHandle.prototype.removeEntry = async function removeEntry(name, options) {
       await origRemoveEntry.call(this, name, options);
-      if (rootDirs.has(this) && isSyncableUserFile(name) && internalWriteDepth === 0) {
+      if (rootDirs.has(this) && isSyncableUserFile(name)) {
         const res = await fetch(apiUrl(`api/files/${encodeURIComponent(name)}`), {
           method: "DELETE",
         });
@@ -770,7 +888,7 @@ function installHooks() {
     FileSystemFileHandle.prototype.createWritable = async function createWritable(options) {
       const stream = await origCreateWritable.call(this, options);
       const name = rootFileHandles.get(this);
-      if (name && internalWriteDepth === 0) {
+      if (name) {
         beginActiveWrite(name);
         trackedStreams.set(stream, { handle: this, name });
       }
@@ -850,6 +968,7 @@ function installHooks() {
       if (isSyncableUserFile(name) && prev !== strVal) {
         const bytes = decodeLocalStorageFile(strVal);
         const baseSha = serverShas.get(name) || "";
+        beginActiveWrite(name);
         void uploadDesignBytes(name, bytes, baseSha)
           .then((reply) => {
             serverShas.set(name, reply.sha256);
@@ -857,7 +976,8 @@ function installHooks() {
             manifest[name] = reply.sha256;
             saveManifest(manifest);
           })
-          .catch((err) => console.warn("[solidcraft-sync] localStorage fallback upload failed:", err));
+          .catch((err) => console.warn("[solidcraft-sync] localStorage fallback upload failed:", err))
+          .finally(() => endActiveWrite(name));
       }
     }
   };
@@ -879,6 +999,7 @@ function installHooks() {
     if (!hasOpfs && key.startsWith(LOCAL_FILE_PREFIX)) {
       const name = key.slice(LOCAL_FILE_PREFIX.length);
       if (isSyncableUserFile(name) && prev !== null) {
+        beginActiveWrite(name);
         void fetch(apiUrl(`api/files/${encodeURIComponent(name)}`), { method: "DELETE" })
           .then(() => {
             serverShas.delete(name);
@@ -886,13 +1007,14 @@ function installHooks() {
             delete manifest[name];
             saveManifest(manifest);
           })
-          .catch((err) => console.warn("[solidcraft-sync] localStorage fallback delete failed:", err));
+          .catch((err) => console.warn("[solidcraft-sync] localStorage fallback delete failed:", err))
+          .finally(() => endActiveWrite(name));
       }
     }
   };
 }
 
-const DESIGN_EXT_RE = /\.(sc|solidcraft)$/i;
+const DESIGN_EXT_RE = /\.(sc|solidcraft|scprt|scasm|scdwg|scdwgt)$/i;
 
 let pollInFlight = false;
 async function checkForRemoteUpdates() {
@@ -900,67 +1022,74 @@ async function checkForRemoteUpdates() {
   pollInFlight = true;
   try {
     const state = await fetchStateWithTimeout(4000);
-    if (state.prefs && typeof state.prefs.revision === "number" && state.prefs.revision > currentPrefsRevision) {
-      applyServerPrefs(state.prefs, true);
-    }
+    await reconcilePrefsOnConnect(state.prefs, true);
 
     const remoteFiles = Array.isArray(state.files) ? state.files : [];
-    const remoteMap = new Map();
-    for (const entry of remoteFiles) {
-      if (entry && isSyncableUserFile(entry.name)) {
-        remoteMap.set(entry.name, entry.sha256);
-      }
-    }
+    let updatedFiles = [];
+    let deletedFiles = [];
 
-    const manifest = loadManifest();
-    const dir = hasOpfs ? await origGetDirectory.call(navigator.storage) : null;
-    if (dir) {
-      rootDirs.add(dir);
-    }
-
-    const updatedFiles = [];
-    const deletedFiles = [];
-    let manifestChanged = false;
-
-    for (const [name, sha] of remoteMap.entries()) {
-      if (serverShas.get(name) === sha || isActivelyWriting(name)) {
-        continue;
+    if (!initialSyncCompleted) {
+      const mergeResult = hasOpfs
+        ? await syncOpfsOnBootstrap(remoteFiles)
+        : await syncLocalStorageFilesOnBootstrap(remoteFiles);
+      initialSyncCompleted = true;
+      updatedFiles = mergeResult.pulledUpdated;
+      deletedFiles = mergeResult.pulledDeleted;
+    } else {
+      const remoteMap = new Map();
+      for (const entry of remoteFiles) {
+        if (entry && isSyncableUserFile(entry.name)) {
+          remoteMap.set(entry.name, entry.sha256);
+        }
       }
-      const bytes = await fetchDesignBytes(name);
-      if (isActivelyWriting(name)) {
-        continue;
-      }
+
+      const manifest = loadManifest();
+      const dir = hasOpfs ? await origGetDirectory.call(navigator.storage) : null;
       if (dir) {
-        await writeOpfsRaw(dir, name, bytes);
-      } else {
-        safeSetItem(`${LOCAL_FILE_PREFIX}${name}`, encodeLocalStorageFile(bytes));
+        rootDirs.add(dir);
       }
-      const actualSha = await sha256Hex(bytes);
-      serverShas.set(name, actualSha);
-      manifest[name] = actualSha;
-      manifestChanged = true;
-      updatedFiles.push(name);
-    }
+      let manifestChanged = false;
 
-    for (const name of Array.from(serverShas.keys())) {
-      if (remoteMap.has(name) || isActivelyWriting(name)) {
-        continue;
+      for (const [name, sha] of remoteMap.entries()) {
+        if (serverShas.get(name) === sha || isActivelyWriting(name)) {
+          continue;
+        }
+        const bytes = await fetchDesignBytes(name);
+        if (isActivelyWriting(name)) {
+          continue;
+        }
+        if (dir) {
+          await writeOpfsRaw(dir, name, bytes);
+        } else {
+          safeSetItem(`${LOCAL_FILE_PREFIX}${name}`, encodeLocalStorageFile(bytes));
+        }
+        const actualSha = await sha256Hex(bytes);
+        serverShas.set(name, actualSha);
+        manifest[name] = actualSha;
+        manifestChanged = true;
+        updatedFiles.push(name);
       }
-      if (dir) {
-        await removeOpfsRaw(dir, name);
-      } else {
-        safeRemoveItem(`${LOCAL_FILE_PREFIX}${name}`);
-      }
-      serverShas.delete(name);
-      if (Object.prototype.hasOwnProperty.call(manifest, name)) {
-        delete manifest[name];
-      }
-      manifestChanged = true;
-      deletedFiles.push(name);
-    }
 
-    if (manifestChanged) {
-      saveManifest(manifest);
+      for (const name of Array.from(serverShas.keys())) {
+        if (remoteMap.has(name) || isActivelyWriting(name)) {
+          continue;
+        }
+        if (dir) {
+          await removeOpfsRaw(dir, name);
+        } else {
+          safeRemoveItem(`${LOCAL_FILE_PREFIX}${name}`);
+        }
+        serverShas.delete(name);
+        if (Object.prototype.hasOwnProperty.call(manifest, name)) {
+          delete manifest[name];
+        }
+        manifestChanged = true;
+        deletedFiles.push(name);
+      }
+
+      if (manifestChanged) {
+        saveManifest(manifest);
+      }
     }
 
     const totalChanged = updatedFiles.length + deletedFiles.length;
@@ -973,11 +1102,30 @@ async function checkForRemoteUpdates() {
       const targetName = changedDesignNames[0];
       showReloadBanner(`Updated on server: ${targetName}`, {
         openLabel: "Open",
-        onOpen: () => {
+        onOpen: ({ openBtn } = {}) => {
+          let unloading = false;
+          const markUnloading = () => {
+            unloading = true;
+          };
+          window.addEventListener("pagehide", markUnloading, { once: true });
           try {
             window.sessionStorage.setItem(PENDING_OPEN_SESSION_KEY, targetName);
           } catch {}
+          setTimeout(() => {
+            if (!unloading) {
+              window.removeEventListener("pagehide", markUnloading);
+              try {
+                if (window.sessionStorage.getItem(PENDING_OPEN_SESSION_KEY) === targetName) {
+                  window.sessionStorage.removeItem(PENDING_OPEN_SESSION_KEY);
+                }
+              } catch {}
+              if (openBtn) {
+                openBtn.disabled = false;
+              }
+            }
+          }, 500);
           window.location.reload();
+          return false;
         },
       });
     } else {
@@ -1049,11 +1197,38 @@ async function handlePendingOpenAfterBoot(targetName) {
   }
 }
 
+function gateWasmInstantiation(gatePromise) {
+  if (typeof WebAssembly !== "object" || !WebAssembly) return;
+  const safeGate = Promise.resolve(gatePromise).catch(() => {});
+  const origInstantiate = WebAssembly.instantiate;
+  const origStreaming = WebAssembly.instantiateStreaming;
+
+  if (typeof origStreaming === "function") {
+    WebAssembly.instantiateStreaming = function instantiateStreaming(...args) {
+      return Promise.all([Reflect.apply(origStreaming, this, args), safeGate]).then(([res]) => res);
+    };
+  }
+  if (typeof origInstantiate === "function") {
+    WebAssembly.instantiate = function instantiate(...args) {
+      return Promise.all([Reflect.apply(origInstantiate, this, args), safeGate]).then(([res]) => res);
+    };
+  }
+
+  safeGate.finally(() => {
+    if (typeof origStreaming === "function" && WebAssembly.instantiateStreaming !== origStreaming) {
+      WebAssembly.instantiateStreaming = origStreaming;
+    }
+    if (typeof origInstantiate === "function" && WebAssembly.instantiate !== origInstantiate) {
+      WebAssembly.instantiate = origInstantiate;
+    }
+  });
+}
+
 const pendingOpenTarget = typeof window !== "undefined" ? consumePendingOpenTarget() : null;
 
 installHooks();
 const prefsBootstrapPromise = bootstrapPrefsAndStartFileSync();
-await prefsBootstrapPromise;
+gateWasmInstantiation(prefsBootstrapPromise);
 
 if (typeof window !== "undefined") {
   if (pendingOpenTarget) {

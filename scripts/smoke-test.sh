@@ -7,7 +7,7 @@ TMP_DATA="$(mktemp -d)"
 
 cleanup() {
   docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
-  rm -rf "$TMP_DATA" >/dev/null 2>&1 || true
+  rm -rf "$TMP_DATA" "/tmp/smoke-healthz-$$.json" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -102,12 +102,14 @@ if [ "${#MCP_TOKEN}" -lt 16 ]; then
   exit 1
 fi
 
-python3 - <<'PY' "$BASE_URL" "$MCP_TOKEN"
-import base64, http.client, json, sys, urllib.error, urllib.request
+python3 - <<'PY' "$BASE_URL" "$MCP_TOKEN" "$TMP_DATA"
+import base64, http.client, json, os, sys, urllib.error, urllib.request
+from pathlib import Path
 from urllib.parse import urlparse
 
 base = sys.argv[1]
 mcp_token = sys.argv[2]
+tmp_data = Path(sys.argv[3])
 
 def req(method, path, body=None, headers=None):
     r = urllib.request.Request(base + path, data=body, method=method, headers=headers or {})
@@ -159,7 +161,7 @@ assert st == 200 and json.loads(p1)["revision"] == 1, (st, p1)
 
 # Traversal and reserved name rejections (HTTP 400)
 parsed = urlparse(base)
-for bad in ["/api/files/../secret.sc", "/api/files/..%2Fsecret.sc", "/api/files/recovery.sc", "/api/files/keep-123-0.sc"]:
+for bad in ["/api/files/../secret.sc", "/api/files/..%2Fsecret.sc", "/api/files/recovery.sc", "/api/files/keep-123-0.sc", "/api/files/foo.sc.bak"]:
     conn = http.client.HTTPConnection(parsed.hostname, parsed.port)
     conn.request("PUT", bad, b"x")
     resp = conn.getresponse()
@@ -244,9 +246,24 @@ mcp_call(5, "execute", {"command": "file.save_as", "params": {"path": "McpSmokeB
 st, _, state_raw = req("GET", "/api/state")
 assert st == 200
 state = json.loads(state_raw)
-assert any(f["name"] == "McpSmokeBox.sc" and f["size"] > 0 for f in state["files"]), state["files"]
+first_entry = next((f for f in state["files"] if f["name"] == "McpSmokeBox.sc"), None)
+assert first_entry and first_entry["size"] > 0, state["files"]
 st, _, sc_bytes = req("GET", "/api/files/McpSmokeBox.sc")
 assert st == 200 and len(sc_bytes) > 0, (st, len(sc_bytes))
+
+# 7. Overwrite existing McpSmokeBox.sc via MCP + write stray.sc.bak -> verify *.bak files never appear in /api/state
+mcp_call(6, "batch", {
+    "commands": [{"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "SmokeBox2"}}]
+})
+mcp_call(7, "execute", {"command": "file.save_as", "params": {"path": "McpSmokeBox.sc"}})
+(tmp_data / "designs" / "stray.sc.bak").write_bytes(b"backup")
+st, _, state2_raw = req("GET", "/api/state")
+assert st == 200
+state2 = json.loads(state2_raw)
+names2 = [f["name"] for f in state2["files"]]
+assert not any(n.lower().endswith(".bak") for n in names2), f".bak file leaked into /api/state: {names2}"
+second_entry = next((f for f in state2["files"] if f["name"] == "McpSmokeBox.sc"), None)
+assert second_entry and second_entry["sha256"] != first_entry["sha256"], (first_entry, second_entry)
 
 print("[smoke] All API and Remote MCP checks passed!")
 PY

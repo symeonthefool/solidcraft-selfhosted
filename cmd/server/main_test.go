@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func setupTestServer(t *testing.T, maxBackups int) (*Server, string, string) {
@@ -232,7 +233,7 @@ func TestFileCRUDIdempotencyBackupsAndConflicts(t *testing.T) {
 }
 
 func TestRejectsTraversalAndReservedNames(t *testing.T) {
-	srv, _, _ := setupTestServer(t, 5)
+	srv, _, dataDir := setupTestServer(t, 5)
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
@@ -247,6 +248,9 @@ func TestRejectsTraversalAndReservedNames(t *testing.T) {
 		"/api/files/keep-123-0.sc",
 		"/api/files/foo.crswap",
 		"/api/files/foo.tmp",
+		"/api/files/foo.bak",
+		"/api/files/Part.sc.bak",
+		"/api/files/Part.SC.BAK",
 		"/api/files/foo.base.sc",
 	}
 	for _, p := range badPaths {
@@ -261,6 +265,46 @@ func TestRejectsTraversalAndReservedNames(t *testing.T) {
 				t.Fatalf("%s %s status = %d, want 400", method, p, resp.StatusCode)
 			}
 		}
+	}
+
+	// Verify /api/state excludes .bak files and symlinks while still returning valid regular files.
+	if err := os.WriteFile(filepath.Join(dataDir, "designs", "RealPart.sc"), []byte("real"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "designs", "RealPart.sc.bak"), []byte("backup"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/hosts", filepath.Join(dataDir, "designs", "SymlinkPart.sc")); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := ts.Client().Get(ts.URL + "/api/state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st struct {
+		Files []FileEntry `json:"files"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		resp.Body.Close()
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/state status = %d, want 200", resp.StatusCode)
+	}
+	if len(st.Files) != 1 || st.Files[0].Name != "RealPart.sc" {
+		t.Fatalf("expected only RealPart.sc in /api/state, got %+v", st.Files)
+	}
+
+	// GET on a symlink inside designs/ must return 404.
+	symResp, err := ts.Client().Get(ts.URL + "/api/files/SymlinkPart.sc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	symResp.Body.Close()
+	if symResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET symlink status = %d, want 404", symResp.StatusCode)
 	}
 }
 
@@ -322,7 +366,7 @@ func TestPrefsRevisioningAndStaticHeaders(t *testing.T) {
 		t.Fatalf("unexpected healthz: %+v", hz)
 	}
 
-	// Check static cache headers & gzip for immutable wasm vs no-cache index/manifest
+	// Check static cache headers & ETag 304 on / and immutable JS
 	resp, err = client.Get(ts.URL + "/")
 	if err != nil {
 		t.Fatal(err)
@@ -330,6 +374,20 @@ func TestPrefsRevisioningAndStaticHeaders(t *testing.T) {
 	resp.Body.Close()
 	if cc := resp.Header.Get("Cache-Control"); cc != "no-cache" {
 		t.Fatalf("/ Cache-Control = %q, want no-cache", cc)
+	}
+	indexETag := resp.Header.Get("ETag")
+	if indexETag == "" {
+		t.Fatalf("expected non-empty ETag on /")
+	}
+	req304, _ := http.NewRequest(http.MethodGet, ts.URL+"/", nil)
+	req304.Header.Set("If-None-Match", indexETag)
+	resp304, err := client.Do(req304)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp304.Body.Close()
+	if resp304.StatusCode != http.StatusNotModified {
+		t.Fatalf("If-None-Match / status = %d, want 304", resp304.StatusCode)
 	}
 
 	resp, err = client.Get(ts.URL + "/solidcraft-web-8778d46dc25e055e.js")
@@ -352,6 +410,9 @@ func TestPrefsRevisioningAndStaticHeaders(t *testing.T) {
 	if resp.Header.Get("Cache-Control") != "no-store" {
 		t.Fatalf("wasm Cache-Control = %q, want no-store", resp.Header.Get("Cache-Control"))
 	}
+	if resp.Header.Get("Vary") != "Accept-Encoding" {
+		t.Fatalf("wasm Vary = %q, want Accept-Encoding", resp.Header.Get("Vary"))
+	}
 	if !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/wasm") {
 		t.Fatalf("wasm Content-Type = %q", resp.Header.Get("Content-Type"))
 	}
@@ -367,6 +428,25 @@ func TestPrefsRevisioningAndStaticHeaders(t *testing.T) {
 	resp.Body.Close()
 	if err != nil || len(uncompressed) != 2048 {
 		t.Fatalf("gzipped wasm body mismatch: len=%d err=%v", len(uncompressed), err)
+	}
+
+	// Accept-Encoding: gzip;q=0 must NOT compress, but should preserve Vary: Accept-Encoding.
+	reqQ0, _ := http.NewRequest(http.MethodGet, ts.URL+"/solidcraft-web-8778d46dc25e055e_bg.wasm", nil)
+	reqQ0.Header.Set("Accept-Encoding", "gzip;q=0")
+	respQ0, err := rawClient.Do(reqQ0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawBody, _ := io.ReadAll(respQ0.Body)
+	respQ0.Body.Close()
+	if respQ0.Header.Get("Content-Encoding") != "" {
+		t.Fatalf("gzip;q=0 unexpectedly compressed response: Content-Encoding=%q", respQ0.Header.Get("Content-Encoding"))
+	}
+	if respQ0.Header.Get("Vary") != "Accept-Encoding" {
+		t.Fatalf("uncompressed wasm Vary = %q, want Accept-Encoding", respQ0.Header.Get("Vary"))
+	}
+	if len(rawBody) != 2048 {
+		t.Fatalf("uncompressed wasm len = %d, want 2048", len(rawBody))
 	}
 }
 
@@ -613,5 +693,90 @@ func TestMCPAuthAndReverseProxy(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent || lastReq.Method != http.MethodDelete {
 		t.Fatalf("DELETE /mcp/<token> failed: status=%d lastReq=%+v", resp.StatusCode, lastReq)
+	}
+}
+
+func TestLongFilenameBackupAndConflictCopy(t *testing.T) {
+	srv, _, dataDir := setupTestServer(t, 3)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	client := ts.Client()
+	names := []string{
+		strings.Repeat("a", 252) + ".sc", // 255 ASCII bytes
+		strings.Repeat("日", 84) + ".sc",  // 255 multi-byte UTF-8 bytes
+		"a." + strings.Repeat("x", 253),  // 255 bytes with oversized "extension"
+	}
+
+	for _, name := range names {
+		if len(name) != 255 {
+			t.Fatalf("test bug: expected 255-byte name, got %d", len(name))
+		}
+		enc := url.PathEscape(name)
+
+		// 1. Initial PUT
+		v1 := []byte("long-v1-" + name[:8])
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/files/"+enc, bytes.NewReader(v1))
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("PUT v1 %q: %v", name, err)
+		}
+		var p1 PutFileResponse
+		_ = json.NewDecoder(resp.Body).Decode(&p1)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT v1 status = %d", resp.StatusCode)
+		}
+
+		// 2. Sequential overwrite creates backup without spinning or failing
+		v2 := []byte("long-v2-" + name[:8])
+		req, _ = http.NewRequest(http.MethodPut, ts.URL+"/api/files/"+enc, bytes.NewReader(v2))
+		req.Header.Set("X-Base-SHA256", p1.Sha256)
+		resp, err = client.Do(req)
+		if err != nil {
+			t.Fatalf("PUT v2 %q: %v", name, err)
+		}
+		var p2 PutFileResponse
+		_ = json.NewDecoder(resp.Body).Decode(&p2)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || p2.ConflictCopy != "" {
+			t.Fatalf("unexpected PUT v2 result: status=%d resp=%+v", resp.StatusCode, p2)
+		}
+
+		// 3. Stale X-Base-SHA256 creates bounded <=255 UTF-8-valid conflict copy
+		v3 := []byte("long-v3-" + name[:8])
+		req, _ = http.NewRequest(http.MethodPut, ts.URL+"/api/files/"+enc, bytes.NewReader(v3))
+		req.Header.Set("X-Base-SHA256", p1.Sha256) // stale
+		resp, err = client.Do(req)
+		if err != nil {
+			t.Fatalf("PUT v3 %q: %v", name, err)
+		}
+		var p3 PutFileResponse
+		_ = json.NewDecoder(resp.Body).Decode(&p3)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT v3 conflict status = %d", resp.StatusCode)
+		}
+		if p3.ConflictCopy == "" || len(p3.ConflictCopy) > 255 || !utf8.ValidString(p3.ConflictCopy) {
+			t.Fatalf("invalid conflictCopy for %q: len=%d valid=%v name=%q", name, len(p3.ConflictCopy), utf8.ValidString(p3.ConflictCopy), p3.ConflictCopy)
+		}
+		gotConflict, err := os.ReadFile(filepath.Join(dataDir, "designs", p3.ConflictCopy))
+		if err != nil || !bytes.Equal(gotConflict, v2) {
+			t.Fatalf("conflict copy mismatch: err=%v body=%q want=%q", err, gotConflict, v2)
+		}
+
+		// 4. DELETE creates _deleted_ backup
+		req, _ = http.NewRequest(http.MethodDelete, ts.URL+"/api/files/"+enc, nil)
+		resp, err = client.Do(req)
+		if err != nil {
+			t.Fatalf("DELETE %q: %v", name, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("DELETE %q status = %d", name, resp.StatusCode)
+		}
+		if _, err := os.Stat(filepath.Join(dataDir, "designs", name)); !os.IsNotExist(err) {
+			t.Fatalf("expected %q to be deleted", name)
+		}
 	}
 }

@@ -164,13 +164,16 @@ Example fields:
 - `mcp.enabled`: whether the MCP server is enabled
 - `mcp.ready`: whether `solidcraft-cli mcp` is accepting requests
 - `mcp.renderGpu`: whether `--render-gpu` is active
-- `mcp.gpu`: output from `solidcraft-cli gpu` (`lands_on`, `renderer`, `chosen` adapter)
+- `mcp.gpu`: output from `solidcraft-cli gpu` (`landsOn`, `renderer`, `chosen` adapter)
 
 ---
 
 ## HTTPS Requirement (Reverse Proxy / Tailscale / Cloudflare Tunnel)
 
 Browsers disable both **WebGPU** and **OPFS** on plain `http://192.168.x.x` LAN addresses because they require a [Secure Context](https://developer.mozilla.org/en-US/docs/Web/Security/Secure_Contexts). Always place this container behind HTTPS when accessing it from other devices:
+
+> [!IMPORTANT]
+> The web UI (`/`) and `/api/*` file-sync endpoints intentionally do **not** implement built-in user login. If you expose SolidCraft to the public internet rather than a private LAN/Tailnet, protect `/` and `/api/*` at your reverse proxy (for example Cloudflare Access, Authelia, Authentik, or Basic Auth). Exempt `/mcp` and `/mcp/*` from browser-redirect SSO login walls, as those routes already enforce your 256-bit `mcp.token` secret.
 
 - **Caddy** (`Caddyfile`):
   ```caddyfile

@@ -31,6 +31,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -394,8 +395,10 @@ func ValidateDesignName(name string) error {
 			return errors.New("file name contains control characters")
 		}
 	}
-	if reservedFiles[name] || strings.HasPrefix(name, "keep-") ||
-		strings.HasSuffix(name, ".crswap") || strings.HasSuffix(name, ".tmp") || strings.HasSuffix(name, ".base.sc") {
+	lower := strings.ToLower(name)
+	if reservedFiles[lower] || strings.HasPrefix(lower, "keep-") ||
+		strings.HasSuffix(lower, ".crswap") || strings.HasSuffix(lower, ".tmp") ||
+		strings.HasSuffix(lower, ".bak") || strings.HasSuffix(lower, ".base.sc") {
 		return errors.New("file name is reserved by SolidCraft")
 	}
 	return nil
@@ -561,20 +564,27 @@ func (s *Server) listFiles() ([]FileEntry, error) {
 	}
 	files := make([]FileEntry, 0, len(dirEntries))
 	for _, de := range dirEntries {
-		if de.IsDir() {
-			continue
-		}
 		name := de.Name()
 		if err := ValidateDesignName(name); err != nil {
 			continue
 		}
-		info, err := de.Info()
+		fullPath := filepath.Join(s.designsDir, name)
+		info, err := os.Lstat(fullPath)
 		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				log.Printf("[files] skipping unreadable entry %q: %v", name, err)
+			}
 			continue
 		}
-		sha, err := s.fileSha(name, filepath.Join(s.designsDir, name), info)
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		sha, err := s.fileSha(name, fullPath, info)
 		if err != nil {
-			return nil, err
+			if !errors.Is(err, os.ErrNotExist) {
+				log.Printf("[files] skipping file %q: %v", name, err)
+			}
+			continue
 		}
 		files = append(files, FileEntry{
 			Name:    name,
@@ -627,13 +637,13 @@ func (s *Server) deleteCachedSha(name string) {
 func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request, name string) {
 	s.fileMu.RLock()
 	fullPath := filepath.Join(s.designsDir, name)
-	info, err := os.Stat(fullPath)
-	if errors.Is(err, os.ErrNotExist) {
+	info, err := os.Lstat(fullPath)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && !info.Mode().IsRegular()) {
 		s.fileMu.RUnlock()
 		http.NotFound(w, r)
 		return
 	}
-	if err != nil || info.IsDir() {
+	if err != nil {
 		s.fileMu.RUnlock()
 		http.Error(w, "cannot read design", http.StatusInternalServerError)
 		return
@@ -818,13 +828,41 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request, name s
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
 
+const maxFilenameBytes = 255
+
+func safeDesignExt(designName string) string {
+	ext := filepath.Ext(designName)
+	if len(ext) > 32 || ext == designName {
+		return ""
+	}
+	return ext
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	for len(s) > maxBytes {
+		_, size := utf8.DecodeLastRuneInString(s)
+		if size <= 0 {
+			s = s[:len(s)-1]
+		} else {
+			s = s[:len(s)-size]
+		}
+	}
+	return s
+}
+
 func (s *Server) createBackupLocked(designName, srcPath, reason, oldSha string, now time.Time) error {
 	dir := filepath.Join(s.backupsDir, designName)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 
-	ext := filepath.Ext(designName)
+	ext := safeDesignExt(designName)
 	sha8 := oldSha
 	if len(sha8) > 8 {
 		sha8 = sha8[:8]
@@ -832,7 +870,7 @@ func (s *Server) createBackupLocked(designName, srcPath, reason, oldSha string, 
 	stamp := now.Format("20060102T150405.000Z")
 
 	var dstPath string
-	for seq := 0; ; seq++ {
+	for seq := 0; seq < 10000; seq++ {
 		var candidate string
 		if seq == 0 {
 			candidate = fmt.Sprintf("%s_%s_%s%s", stamp, reason, sha8, ext)
@@ -843,7 +881,12 @@ func (s *Server) createBackupLocked(designName, srcPath, reason, oldSha string, 
 		if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
 			dstPath = p
 			break
+		} else if err != nil {
+			return err
 		}
+	}
+	if dstPath == "" {
+		return errors.New("exhausted unique backup file names")
 	}
 
 	if err := copyFileAtomic(srcPath, dstPath); err != nil {
@@ -889,17 +932,22 @@ func pruneBackupsDir(dir string, keep int) error {
 }
 
 func (s *Server) createConflictCopyLocked(designName, srcPath, oldSha string, now time.Time) (string, error) {
-	ext := filepath.Ext(designName)
+	ext := safeDesignExt(designName)
 	stem := strings.TrimSuffix(designName, ext)
 	stamp := now.Format("2006-01-02 15-04-05")
 
-	for seq := 1; ; seq++ {
-		var candidate string
+	for seq := 1; seq < 10000; seq++ {
+		var suffix string
 		if seq == 1 {
-			candidate = fmt.Sprintf("%s (conflict %s)%s", stem, stamp, ext)
+			suffix = fmt.Sprintf(" (conflict %s)%s", stamp, ext)
 		} else {
-			candidate = fmt.Sprintf("%s (conflict %s %d)%s", stem, stamp, seq, ext)
+			suffix = fmt.Sprintf(" (conflict %s %d)%s", stamp, seq, ext)
 		}
+		maxStem := maxFilenameBytes - len(suffix)
+		if maxStem < 1 {
+			return "", errors.New("conflict filename suffix exceeds limit")
+		}
+		candidate := truncateUTF8Bytes(stem, maxStem) + suffix
 		dstPath := filepath.Join(s.designsDir, candidate)
 		if _, err := os.Stat(dstPath); errors.Is(err, os.ErrNotExist) {
 			if err := copyFileAtomic(srcPath, dstPath); err != nil {
@@ -909,8 +957,11 @@ func (s *Server) createConflictCopyLocked(designName, srcPath, oldSha string, no
 				s.setCachedSha(candidate, info.Size(), info.ModTime().UnixNano(), oldSha)
 			}
 			return candidate, nil
+		} else if err != nil {
+			return "", err
 		}
 	}
+	return "", errors.New("exhausted unique conflict copy names")
 }
 
 func (s *Server) handleBackupSubpath(w http.ResponseWriter, r *http.Request) {
@@ -1192,20 +1243,33 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", ctype)
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if strings.HasSuffix(strings.ToLower(relPath), ".wasm") {
+	isWasm := strings.HasSuffix(strings.ToLower(relPath), ".wasm")
+	compressible := info.Size() >= gzipMinBytes && isCompressibleContentType(ctype)
+	if compressible {
+		w.Header().Set("Vary", "Accept-Encoding")
+	}
+
+	if isWasm {
 		w.Header().Set("Cache-Control", "no-store")
-	} else if immutableAssetRe.MatchString(relPath) {
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	} else {
-		w.Header().Set("Cache-Control", "no-cache")
+		if immutableAssetRe.MatchString(relPath) {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		etag := fmt.Sprintf(`W/"%x-%x"`, info.Size(), info.ModTime().UnixNano())
+		w.Header().Set("ETag", etag)
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			etagMatches(r.Header.Get("If-None-Match"), etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 	}
 
 	if r.Method == http.MethodGet &&
 		r.Header.Get("Range") == "" &&
-		info.Size() >= gzipMinBytes &&
-		isCompressibleContentType(ctype) &&
+		compressible &&
 		acceptsGzip(r.Header.Get("Accept-Encoding")) {
-		w.Header().Set("Vary", "Accept-Encoding")
 		w.Header().Set("Content-Encoding", "gzip")
 		w.Header().Del("Content-Length")
 		gz, err := gzip.NewWriterLevel(w, gzip.BestSpeed)
@@ -1218,6 +1282,27 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	}
 
 	http.ServeContent(w, r, filepath.Base(target), info.ModTime(), f)
+}
+
+func etagMatches(ifNoneMatch, etag string) bool {
+	inm := strings.TrimSpace(ifNoneMatch)
+	if inm == "" || etag == "" {
+		return false
+	}
+	if inm == "*" {
+		return true
+	}
+	wantOpaque := strings.TrimPrefix(etag, "W/")
+	for _, raw := range strings.Split(inm, ",") {
+		cand := strings.TrimSpace(raw)
+		if cand == "" {
+			continue
+		}
+		if cand == "*" || strings.TrimPrefix(cand, "W/") == wantOpaque {
+			return true
+		}
+	}
+	return false
 }
 
 func staticContentType(relPath string) string {
@@ -1263,7 +1348,28 @@ func isCompressibleContentType(ctype string) bool {
 
 func acceptsGzip(header string) bool {
 	for _, part := range strings.Split(header, ",") {
-		if strings.TrimSpace(strings.Split(part, ";")[0]) == "gzip" {
+		fields := strings.Split(part, ";")
+		if len(fields) == 0 {
+			continue
+		}
+		coding := strings.ToLower(strings.TrimSpace(fields[0]))
+		if coding != "gzip" {
+			continue
+		}
+		qAllowed := true
+		for _, param := range fields[1:] {
+			k, v, ok := strings.Cut(param, "=")
+			if !ok {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(k), "q") {
+				q, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+				if err == nil && q <= 0 {
+					qAllowed = false
+				}
+			}
+		}
+		if qAllowed {
 			return true
 		}
 	}
@@ -1664,7 +1770,7 @@ func terminateProcess(cmd *exec.Cmd, waitCh <-chan error) {
 	}
 	select {
 	case <-waitCh:
-	case <-time.After(5 * time.Second):
+	case <-time.After(4 * time.Second):
 		if cmd != nil && cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
@@ -1858,7 +1964,9 @@ func constantTimeTokenMatch(given, expected string) bool {
 	if given == "" || expected == "" {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(given), []byte(expected)) == 1
+	gSum := sha256.Sum256([]byte(given))
+	eSum := sha256.Sum256([]byte(expected))
+	return subtle.ConstantTimeCompare(gSum[:], eSum[:]) == 1
 }
 
 func parseBearerHeader(authHeader string) (string, bool) {
@@ -1998,10 +2106,15 @@ func main() {
 		}
 	case <-sigCtx.Done():
 		log.Printf("shutdown signal received; stopping HTTP server and MCP backend")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		closeDone := make(chan struct{})
+		go func() {
+			srv.Close()
+			close(closeDone)
+		}()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		_ = httpSrv.Shutdown(shutdownCtx)
 		cancel()
-		srv.Close()
+		<-closeDone
 		if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatal(err)
 		}

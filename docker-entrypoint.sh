@@ -12,12 +12,7 @@ mkdir -p "$DATA_DIR/designs" "$DATA_DIR/backups" "$MCP_HOME_DIR" "$MCP_CACHE_DIR
 chmod 700 "$MCP_RUNTIME_DIR"
 
 if [ "$(id -u)" = "0" ]; then
-    chown "$PUID:$PGID" "$DATA_DIR" "$DATA_DIR/designs" "$DATA_DIR/backups" "$MCP_HOME_DIR" "$MCP_CACHE_DIR" "$MCP_RUNTIME_DIR"
-    for f in "$DATA_DIR/prefs.json" "$DATA_DIR/mcp.token"; do
-        if [ -f "$f" ]; then
-            chown "$PUID:$PGID" "$f"
-        fi
-    done
+    chown -R "$PUID:$PGID" "$DATA_DIR" "$MCP_HOME_DIR" "$MCP_CACHE_DIR" "$MCP_RUNTIME_DIR"
 
     GIDS="$PGID"
     add_gid() {

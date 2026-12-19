@@ -74,18 +74,19 @@ var (
 )
 
 type Config struct {
-	ListenAddr        string
-	SiteDir           string
-	DataDir           string
-	MaxBackups        int
-	MaxFileBytes      int64
-	MCPEnabled        bool
-	MCPToken          string
-	CLIBin            string
-	MCPRenderGPU      string
-	MCPSessionDesigns bool
-	MCPCompact        bool
-	MCPBackendURL     string
+	ListenAddr           string
+	SiteDir              string
+	DataDir              string
+	MaxBackups           int
+	MaxFileBytes         int64
+	MCPEnabled           bool
+	MCPToken             string
+	CLIBin               string
+	MCPRenderGPU         string
+	MCPSessionDesigns    bool
+	MCPCompact           bool
+	MCPBackendURL        string
+	DisableMCPLiveBridge bool
 }
 
 type GPUStatus struct {
@@ -97,10 +98,12 @@ type GPUStatus struct {
 }
 
 type MCPHealthStatus struct {
-	Enabled   bool       `json:"enabled"`
-	Ready     bool       `json:"ready"`
-	RenderGPU bool       `json:"renderGpu"`
-	GPU       *GPUStatus `json:"gpu,omitempty"`
+	Enabled     bool       `json:"enabled"`
+	Ready       bool       `json:"ready"`
+	RenderGPU   bool       `json:"renderGpu"`
+	Mode        string     `json:"mode,omitempty"`
+	LiveClients int        `json:"liveClients"`
+	GPU         *GPUStatus `json:"gpu,omitempty"`
 }
 
 type FileEntry struct {
@@ -185,16 +188,21 @@ type Server struct {
 	gpuStatus      *GPUStatus
 	mcpTransport   *http.Transport
 
-	mcpMu          sync.RWMutex
-	mcpTargetURL   *url.URL
-	mcpReady       bool
-	mcpRenderGPU   bool
-	mcpReadyCh     chan struct{}
-	mcpClosed      bool
-	stopCh         chan struct{}
-	supervisorDone chan struct{}
-	bgWg           sync.WaitGroup
-	closeOnce      sync.Once
+	mcpMu              sync.RWMutex
+	mcpTargetURL       *url.URL
+	mcpReady           bool
+	mcpRenderGPU       bool
+	mcpReadyCh         chan struct{}
+	mcpLiveTargetURL   *url.URL
+	mcpLiveReady       bool
+	mcpClosed          bool
+	controlBridge      *ControlBridge
+	mcpRouter          *mcpSessionRouter
+	stopCh             chan struct{}
+	supervisorDone     chan struct{}
+	liveSupervisorDone chan struct{}
+	bgWg               sync.WaitGroup
+	closeOnce          sync.Once
 }
 
 func loadConfig() (Config, error) {
@@ -260,6 +268,14 @@ func loadConfig() (Config, error) {
 		cfg.MCPCompact = b
 	}
 
+	if v := strings.TrimSpace(os.Getenv("SOLIDCRAFT_MCP_LIVE_BRIDGE")); v != "" {
+		b, err := parseBoolEnv(v)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid SOLIDCRAFT_MCP_LIVE_BRIDGE %q: %w", v, err)
+		}
+		cfg.DisableMCPLiveBridge = !b
+	}
+
 	return cfg, nil
 }
 
@@ -305,16 +321,17 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:            cfg,
-		designsDir:     designsDir,
-		backupsDir:     backupsDir,
-		prefsPath:      filepath.Join(cfg.DataDir, "prefs.json"),
-		mcpTokenPath:   filepath.Join(cfg.DataDir, "mcp.token"),
-		shaCache:       make(map[string]shaCacheEntry),
-		prefs:          PrefsState{Revision: 0, Items: make(map[string]string)},
-		mcpReadyCh:     make(chan struct{}),
-		stopCh:         make(chan struct{}),
-		supervisorDone: make(chan struct{}),
+		cfg:                cfg,
+		designsDir:         designsDir,
+		backupsDir:         backupsDir,
+		prefsPath:          filepath.Join(cfg.DataDir, "prefs.json"),
+		mcpTokenPath:       filepath.Join(cfg.DataDir, "mcp.token"),
+		shaCache:           make(map[string]shaCacheEntry),
+		prefs:              PrefsState{Revision: 0, Items: make(map[string]string)},
+		mcpReadyCh:         make(chan struct{}),
+		stopCh:             make(chan struct{}),
+		supervisorDone:     make(chan struct{}),
+		liveSupervisorDone: make(chan struct{}),
 		mcpTransport: &http.Transport{
 			Proxy:                 nil,
 			MaxIdleConns:          64,
@@ -345,6 +362,7 @@ func NewServer(cfg Config) (*Server, error) {
 
 	if !cfg.MCPEnabled {
 		close(s.supervisorDone)
+		close(s.liveSupervisorDone)
 		s.startWarmShaCache()
 		return s, nil
 	}
@@ -361,6 +379,7 @@ func NewServer(cfg Config) (*Server, error) {
 		s.mcpRenderGPU = cfg.MCPRenderGPU == "true"
 		s.setMCPBackend(u, s.mcpRenderGPU, true)
 		close(s.supervisorDone)
+		close(s.liveSupervisorDone)
 		s.startWarmShaCache()
 		return s, nil
 	}
@@ -395,6 +414,18 @@ func NewServer(cfg Config) (*Server, error) {
 		useRenderGPU = probeHardwareGPU(cliPath)
 	}
 	s.setMCPBackend(nil, useRenderGPU, false)
+
+	if !cfg.DisableMCPLiveBridge && !cfg.MCPSessionDesigns {
+		cb, err := NewControlBridge(s.designsDir, cliPath, s.saveDesignBytesInternal)
+		if err != nil {
+			return nil, err
+		}
+		s.controlBridge = cb
+		s.mcpRouter = newMCPSessionRouter(s.mcpToken, s.mcpTransport)
+		go s.superviseLiveMCP()
+	} else {
+		close(s.liveSupervisorDone)
+	}
 
 	go s.superviseMCP(useRenderGPU)
 	s.startWarmShaCache()
@@ -721,6 +752,39 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleListBackups(w, r, "")
+
+	case p == "/api/control/poll":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if s.controlBridge == nil {
+			http.NotFound(w, r)
+			return
+		}
+		s.controlBridge.HandlePoll(w, r)
+
+	case p == "/api/control/reply":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if s.controlBridge == nil {
+			http.NotFound(w, r)
+			return
+		}
+		s.controlBridge.HandleReply(w, r)
+
+	case p == "/api/control/disconnect":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if s.controlBridge == nil {
+			http.NotFound(w, r)
+			return
+		}
+		s.controlBridge.HandleDisconnect(w, r)
 
 	case strings.HasPrefix(p, "/api/backups/"):
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -1209,6 +1273,86 @@ func (s *Server) handlePutFile(w http.ResponseWriter, r *http.Request, name stri
 		MtimeMs:      newInfo.ModTime().UnixMilli(),
 		ConflictCopy: conflictCopy,
 	})
+}
+
+func (s *Server) saveDesignBytesInternal(relPath string, data []byte) (string, error) {
+	if s.cfg.MaxFileBytes > 0 && int64(len(data)) > s.cfg.MaxFileBytes {
+		return "", errors.New("file exceeds maximum allowed size")
+	}
+
+	tmpFile, err := os.CreateTemp(s.designsDir, ".tmp-*")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	sum := sha256.Sum256(data)
+	newSha := hex.EncodeToString(sum[:])
+
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return "", err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return "", err
+	}
+	if err := syncFilePath(tmpPath); err != nil {
+		return "", err
+	}
+
+	s.fileMu.Lock()
+	defer s.fileMu.Unlock()
+
+	targetPath, err := resolveSafeDesignPath(s.designsDir, relPath, true)
+	if err != nil {
+		return "", err
+	}
+
+	oldInfo, statErr := os.Lstat(targetPath)
+	if statErr == nil {
+		if !oldInfo.Mode().IsRegular() {
+			return "", errors.New("target path is not a regular file")
+		}
+		oldSha, err := s.fileSha(relPath, targetPath, oldInfo)
+		if err != nil {
+			return "", err
+		}
+		if oldSha == newSha {
+			return newSha, nil
+		}
+		if s.cfg.MaxBackups > 0 {
+			if err := s.createBackupLocked(relPath, targetPath, "save", oldSha, time.Now().UTC()); err != nil {
+				return "", fmt.Errorf("saving backup: %w", err)
+			}
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return "", statErr
+	}
+
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		if errors.Is(err, syscall.EXDEV) {
+			if copyErr := copyFileAtomic(tmpPath, targetPath); copyErr != nil {
+				return "", copyErr
+			}
+			_ = os.Remove(tmpPath)
+		} else {
+			return "", err
+		}
+	}
+	cleanupTmp = false
+
+	newInfo, err := os.Lstat(targetPath)
+	if err != nil {
+		return "", err
+	}
+	s.setCachedSha(relPath, newInfo.Size(), newInfo.ModTime().UnixNano(), newSha)
+	return newSha, nil
 }
 
 func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request, name string) {
@@ -2197,14 +2341,31 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func (s *Server) mcpHealthStatus() MCPHealthStatus {
 	s.mcpMu.RLock()
 	ready := s.mcpReady
+	liveReady := s.mcpLiveReady
 	renderGPU := s.mcpRenderGPU
 	s.mcpMu.RUnlock()
 
+	liveClients := 0
+	if s.controlBridge != nil {
+		liveClients = s.controlBridge.LiveClientCount()
+	}
+
+	mode := ""
+	if s.cfg.MCPEnabled {
+		if s.controlBridge != nil && liveReady && liveClients > 0 {
+			mode = "live-browser"
+		} else if ready {
+			mode = "headless"
+		}
+	}
+
 	return MCPHealthStatus{
-		Enabled:   s.cfg.MCPEnabled,
-		Ready:     ready,
-		RenderGPU: renderGPU,
-		GPU:       s.gpuStatus,
+		Enabled:     s.cfg.MCPEnabled,
+		Ready:       ready || (liveReady && liveClients > 0),
+		RenderGPU:   renderGPU,
+		Mode:        mode,
+		LiveClients: liveClients,
+		GPU:         s.gpuStatus,
 	}
 }
 
@@ -2219,9 +2380,15 @@ func (s *Server) Close() {
 		}
 		s.mcpReady = false
 		s.mcpTargetURL = nil
+		s.mcpLiveReady = false
+		s.mcpLiveTargetURL = nil
 		s.mcpMu.Unlock()
+		if s.controlBridge != nil {
+			s.controlBridge.Close()
+		}
 	})
 	<-s.supervisorDone
+	<-s.liveSupervisorDone
 	s.bgWg.Wait()
 	if s.mcpTransport != nil {
 		s.mcpTransport.CloseIdleConnections()
@@ -2242,6 +2409,28 @@ func (s *Server) setMCPBackend(target *url.URL, renderGPU bool, ready bool) {
 		s.mcpReadyCh = make(chan struct{})
 	}
 	s.mcpReady = ready
+}
+
+func (s *Server) setLiveMCPBackend(target *url.URL, ready bool) {
+	s.mcpMu.Lock()
+	defer s.mcpMu.Unlock()
+	if s.mcpClosed {
+		return
+	}
+	s.mcpLiveTargetURL = target
+	s.mcpLiveReady = ready
+}
+
+func (s *Server) getMCPTargets() (headlessURL *url.URL, headlessReady bool, liveURL *url.URL, liveReady bool) {
+	s.mcpMu.RLock()
+	defer s.mcpMu.RUnlock()
+	return s.mcpTargetURL, s.mcpReady, s.mcpLiveTargetURL, s.mcpLiveReady
+}
+
+func (s *Server) isLiveMCPReady() bool {
+	s.mcpMu.RLock()
+	defer s.mcpMu.RUnlock()
+	return s.mcpLiveReady && s.mcpLiveTargetURL != nil
 }
 
 func (s *Server) waitForMCPTarget(ctx context.Context, timeout time.Duration) (*url.URL, bool) {
@@ -2572,12 +2761,16 @@ func (s *Server) superviseMCP(initialRenderGPU bool) {
 
 		cmd := exec.Command(s.cfg.CLIBin, args...)
 		cmd.Dir = s.designsDir
-		cmd.Env = upsertEnv(os.Environ(), map[string]string{
+		envOverrides := map[string]string{
 			"SOLIDCRAFT_MCP_TOKEN": s.mcpToken,
 			"HOME":                 mcpHomeDir,
 			"XDG_CACHE_HOME":       mcpCacheDir,
 			"XDG_RUNTIME_DIR":      mcpRuntimeDir,
-		})
+		}
+		if s.controlBridge != nil {
+			envOverrides["TMPDIR"] = s.controlBridge.ScratchDir()
+		}
+		cmd.Env = upsertEnv(os.Environ(), envOverrides)
 
 		stdoutPipe, err := cmd.StdoutPipe()
 		if err != nil {
@@ -2690,6 +2883,153 @@ func (s *Server) superviseMCP(initialRenderGPU bool) {
 	}
 }
 
+func (s *Server) superviseLiveMCP() {
+	defer close(s.liveSupervisorDone)
+
+	backoff := 500 * time.Millisecond
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		default:
+		}
+
+		port, err := allocateLoopbackPort()
+		if err != nil {
+			log.Printf("[solidcraft-mcp-live] failed allocating loopback port: %v", err)
+			if !s.sleepOrStop(backoff) {
+				return
+			}
+			backoff = nextBackoff(backoff)
+			continue
+		}
+
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
+		targetURL := &url.URL{Scheme: "http", Host: addr}
+
+		args := []string{
+			"mcp",
+			"--connect", s.controlBridge.Addr(),
+			"--token", s.controlBridge.Token(),
+			"--allow-path", s.designsDir,
+			"--require-allow-path",
+			"--http", addr,
+		}
+		if s.cfg.MCPCompact {
+			args = append(args, "--compact")
+		}
+
+		cmd := exec.Command(s.cfg.CLIBin, args...)
+		cmd.Dir = s.designsDir
+		cmd.Env = upsertEnv(os.Environ(), map[string]string{
+			"SOLIDCRAFT_MCP_TOKEN": s.mcpToken,
+			"HOME":                 mcpHomeDir,
+			"XDG_CACHE_HOME":       mcpCacheDir,
+			"XDG_RUNTIME_DIR":      mcpRuntimeDir,
+			"TMPDIR":               s.controlBridge.ScratchDir(),
+		})
+
+		stdoutPipe, err := cmd.StdoutPipe()
+		if err != nil {
+			log.Printf("[solidcraft-mcp-live] stdout pipe error: %v", err)
+			if !s.sleepOrStop(backoff) {
+				return
+			}
+			backoff = nextBackoff(backoff)
+			continue
+		}
+		stderrPipe, err := cmd.StderrPipe()
+		if err != nil {
+			log.Printf("[solidcraft-mcp-live] stderr pipe error: %v", err)
+			if !s.sleepOrStop(backoff) {
+				return
+			}
+			backoff = nextBackoff(backoff)
+			continue
+		}
+
+		if err := cmd.Start(); err != nil {
+			log.Printf("[solidcraft-mcp-live] failed to start %s: %v", s.cfg.CLIBin, err)
+			s.setLiveMCPBackend(nil, false)
+			if !s.sleepOrStop(backoff) {
+				return
+			}
+			backoff = nextBackoff(backoff)
+			continue
+		}
+
+		var pipeWG sync.WaitGroup
+		pipeWG.Add(2)
+		go s.pipeProcessLogs("[solidcraft-mcp-live]", stdoutPipe, &pipeWG)
+		go s.pipeProcessLogs("[solidcraft-mcp-live]", stderrPipe, &pipeWG)
+
+		waitCh := make(chan error, 1)
+		go func() {
+			pipeWG.Wait()
+			waitCh <- cmd.Wait()
+		}()
+
+		becameReady := false
+		earlyExit := false
+		var exitErr error
+
+		for !becameReady {
+			select {
+			case <-s.stopCh:
+				terminateProcess(cmd, waitCh)
+				s.setLiveMCPBackend(nil, false)
+				return
+			case exitErr = <-waitCh:
+				earlyExit = true
+			default:
+			}
+			if earlyExit {
+				break
+			}
+
+			conn, dialErr := net.DialTimeout("tcp", addr, 150*time.Millisecond)
+			if dialErr == nil {
+				_ = conn.Close()
+				becameReady = true
+				backoff = 500 * time.Millisecond
+				s.setLiveMCPBackend(targetURL, true)
+				log.Printf("[solidcraft-mcp-live] ready on http://%s/mcp (control=%s designs=%s)", addr, s.controlBridge.Addr(), s.designsDir)
+				break
+			}
+
+			if !s.sleepOrStop(50 * time.Millisecond) {
+				terminateProcess(cmd, waitCh)
+				s.setLiveMCPBackend(nil, false)
+				return
+			}
+		}
+
+		if earlyExit {
+			s.setLiveMCPBackend(nil, false)
+			log.Printf("[solidcraft-mcp-live] exited before readiness (%v); restarting in %s", exitErr, backoff)
+			if !s.sleepOrStop(backoff) {
+				return
+			}
+			backoff = nextBackoff(backoff)
+			continue
+		}
+
+		select {
+		case <-s.stopCh:
+			terminateProcess(cmd, waitCh)
+			s.setLiveMCPBackend(nil, false)
+			return
+		case exitErr = <-waitCh:
+			s.setLiveMCPBackend(nil, false)
+			log.Printf("[solidcraft-mcp-live] exited unexpectedly (%v); restarting in %s", exitErr, backoff)
+			if !s.sleepOrStop(backoff) {
+				return
+			}
+			backoff = nextBackoff(backoff)
+		}
+	}
+}
+
 func (s *Server) sleepOrStop(d time.Duration) bool {
 	timer := time.NewTimer(d)
 	defer timer.Stop()
@@ -2771,6 +3111,37 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	if !authorized {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="SolidCraft MCP"`)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+
+	if s.controlBridge != nil && s.mcpRouter != nil {
+		headlessURL, headlessReady, liveURL, liveReady := s.getMCPTargets()
+		liveClients := s.controlBridge.LiveClientCount()
+
+		var chosenURL *url.URL
+		chosenKey := ""
+		if liveClients > 0 && liveReady && liveURL != nil {
+			chosenURL = liveURL
+			chosenKey = "live"
+		} else if headlessReady && headlessURL != nil {
+			chosenURL = headlessURL
+			chosenKey = "headless"
+		} else {
+			targetURL, ok := s.waitForMCPTarget(r.Context(), 10*time.Second)
+			if !ok {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "MCP backend is starting or unavailable"})
+				return
+			}
+			headlessURL, headlessReady, liveURL, liveReady = s.getMCPTargets()
+			if s.controlBridge.LiveClientCount() > 0 && liveReady && liveURL != nil {
+				chosenURL = liveURL
+				chosenKey = "live"
+			} else {
+				chosenURL = targetURL
+				chosenKey = "headless"
+			}
+		}
+		s.mcpRouter.serveHTTP(w, r, chosenURL, chosenKey, headlessURL, liveURL)
 		return
 	}
 

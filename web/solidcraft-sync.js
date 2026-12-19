@@ -220,6 +220,7 @@ function isActivelyWriting(name) {
   return (activeWriteCounts.get(name) || 0) > 0;
 }
 
+let completedOpfsUploads = 0;
 const serverShas = new Map();
 let currentPrefsRevision = 0;
 let prefsTimer = null;
@@ -1825,6 +1826,7 @@ function installHooks() {
         const reply = await uploadDesignBytes(info.name, bytes, baseSha);
 
         serverShas.set(info.name, reply.sha256);
+        completedOpfsUploads++;
         const manifest = loadManifest();
         manifest[info.name] = reply.sha256;
         saveManifest(manifest);
@@ -4093,6 +4095,517 @@ if (typeof window !== "undefined" && hasOpfs && window.isSecureContext) {
 
 const pendingOpenTarget = typeof window !== "undefined" ? consumePendingOpenTarget() : null;
 
+let mcpControlInFlight = 0;
+let mcpRafPumpInstalled = false;
+const mcpPendingRafs = new Map();
+let mcpNextRafId = 1;
+let mcpDownloadCaptureInstalled = false;
+const mcpBlobUrlMap = new Map();
+const mcpCapturedDownloads = new Map();
+const mcpDownloadWaiters = new Map();
+
+function kickBackgroundRafPump() {
+  if (typeof document === "undefined" || document.visibilityState !== "hidden") return;
+  for (const [, entry] of mcpPendingRafs.entries()) {
+    if (!entry.fired && entry.timerId === null) {
+      entry.timerId = setTimeout(() => entry.run(performance.now()), 16);
+    }
+  }
+}
+
+function installBackgroundRafPump() {
+  if (mcpRafPumpInstalled || typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+    return;
+  }
+  mcpRafPumpInstalled = true;
+  const origRAF = window.requestAnimationFrame.bind(window);
+  const origCAF = typeof window.cancelAnimationFrame === "function" ? window.cancelAnimationFrame.bind(window) : () => {};
+
+  window.requestAnimationFrame = function wrappedRAF(callback) {
+    const vid = mcpNextRafId++;
+    const entry = {
+      nativeId: null,
+      timerId: null,
+      fired: false,
+      run(ts) {
+        if (entry.fired) return;
+        entry.fired = true;
+        mcpPendingRafs.delete(vid);
+        if (entry.nativeId !== null) {
+          try {
+            origCAF(entry.nativeId);
+          } catch {}
+          entry.nativeId = null;
+        }
+        if (entry.timerId !== null) {
+          clearTimeout(entry.timerId);
+          entry.timerId = null;
+        }
+        callback(ts);
+      },
+    };
+    mcpPendingRafs.set(vid, entry);
+    entry.nativeId = origRAF((ts) => entry.run(ts));
+    if (mcpControlInFlight > 0 && typeof document !== "undefined" && document.visibilityState === "hidden") {
+      entry.timerId = setTimeout(() => entry.run(performance.now()), 16);
+    }
+    return vid;
+  };
+
+  window.cancelAnimationFrame = function wrappedCAF(vid) {
+    const entry = mcpPendingRafs.get(vid);
+    if (!entry) {
+      try {
+        origCAF(vid);
+      } catch {}
+      return;
+    }
+    entry.fired = true;
+    mcpPendingRafs.delete(vid);
+    if (entry.nativeId !== null) {
+      try {
+        origCAF(entry.nativeId);
+      } catch {}
+      entry.nativeId = null;
+    }
+    if (entry.timerId !== null) {
+      clearTimeout(entry.timerId);
+      entry.timerId = null;
+    }
+  };
+}
+
+function pruneCapturedDownloads() {
+  const cutoff = Date.now() - 60000;
+  for (const [k, entry] of mcpCapturedDownloads.entries()) {
+    if (entry.ts < cutoff) {
+      mcpCapturedDownloads.delete(k);
+    }
+  }
+}
+
+function installMcpDownloadCapture() {
+  if (mcpDownloadCaptureInstalled || typeof window === "undefined") {
+    return;
+  }
+  mcpDownloadCaptureInstalled = true;
+
+  if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+    const origCreate = URL.createObjectURL.bind(URL);
+    const origRevoke = typeof URL.revokeObjectURL === "function" ? URL.revokeObjectURL.bind(URL) : () => {};
+
+    URL.createObjectURL = function wrappedCreateObjectURL(obj) {
+      const url = origCreate(obj);
+      if (obj && typeof Blob !== "undefined" && obj instanceof Blob) {
+        const timer = setTimeout(() => {
+          mcpBlobUrlMap.delete(url);
+        }, 30000);
+        mcpBlobUrlMap.set(url, { blob: obj, timer, revoked: false });
+      }
+      return url;
+    };
+
+    URL.revokeObjectURL = function wrappedRevokeObjectURL(url) {
+      const rec = mcpBlobUrlMap.get(url);
+      if (!rec) {
+        origRevoke(url);
+        return;
+      }
+      if (!rec.revoked) {
+        rec.revoked = true;
+        clearTimeout(rec.timer);
+        rec.timer = setTimeout(() => {
+          mcpBlobUrlMap.delete(url);
+          origRevoke(url);
+        }, 30000);
+      }
+    };
+  }
+
+  if (typeof HTMLAnchorElement !== "undefined" && HTMLAnchorElement.prototype && typeof HTMLAnchorElement.prototype.click === "function") {
+    const origClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function wrappedAnchorClick() {
+      const dlName = this.getAttribute("download") || this.download || "";
+      if (typeof dlName === "string" && dlName.startsWith("__mcp_bridge_")) {
+        const rec = mcpBlobUrlMap.get(this.href);
+        if (rec && rec.blob) {
+          void rec.blob
+            .arrayBuffer()
+            .then((buf) => {
+              const bytes = new Uint8Array(buf);
+              const waiter = mcpDownloadWaiters.get(dlName);
+              if (waiter) {
+                mcpDownloadWaiters.delete(dlName);
+                clearTimeout(waiter.timer);
+                waiter.resolve(bytes);
+              } else {
+                pruneCapturedDownloads();
+                mcpCapturedDownloads.set(dlName, { bytes, ts: Date.now() });
+              }
+            })
+            .catch((err) => {
+              const waiter = mcpDownloadWaiters.get(dlName);
+              if (waiter) {
+                mcpDownloadWaiters.delete(dlName);
+                clearTimeout(waiter.timer);
+                waiter.reject(err);
+              }
+            });
+          return;
+        }
+      }
+      return origClick.apply(this, arguments);
+    };
+  }
+}
+
+function waitForMcpDownload(name, timeoutMs) {
+  const existing = mcpCapturedDownloads.get(name);
+  if (existing) {
+    mcpCapturedDownloads.delete(name);
+    return Promise.resolve(existing.bytes);
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      mcpDownloadWaiters.delete(name);
+      reject(new Error(`Timed out waiting for browser capture ${name}`));
+    }, timeoutMs);
+    mcpDownloadWaiters.set(name, { resolve, reject, timer });
+  });
+}
+
+function cancelMcpDownloadWaiter(name) {
+  const waiter = mcpDownloadWaiters.get(name);
+  if (waiter) {
+    mcpDownloadWaiters.delete(name);
+    clearTimeout(waiter.timer);
+    waiter.reject(new Error("cancelled"));
+  }
+  mcpCapturedDownloads.delete(name);
+}
+
+function uint8ToBase64(bytes) {
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode.apply(null, chunk);
+  }
+  return btoa(binary);
+}
+
+async function waitForActiveWritesToSettle(timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    let anyActive = false;
+    for (const count of activeWriteCounts.values()) {
+      if (count > 0) {
+        anyActive = true;
+        break;
+      }
+    }
+    if (!anyActive) return;
+    await new Promise((r) => setTimeout(r, 30));
+  }
+}
+
+const READ_ONLY_CONTROL_COMMANDS = new Set([
+  "engine.commands",
+  "engine.describe",
+  "document.list",
+  "document.revision",
+  "document.selection",
+  "document.inspect",
+  "parameters.list",
+  "inspect.measure",
+  "ui.inspect",
+  "ui.help",
+]);
+
+function isMutatingCadCommand(method, params) {
+  if (method === "engine.batch" || method === "engine.script") return true;
+  if (method === "engine.execute" || method === "command") {
+    const cmd = params && (params.command || params.id);
+    if (typeof cmd !== "string") return false;
+    return !READ_ONLY_CONTROL_COMMANDS.has(cmd.toLowerCase());
+  }
+  return false;
+}
+
+async function openFileLiveFromServer(relPath, openCommand) {
+  if (hasOpfs && window.isSecureContext) {
+    const dir = await origGetDirectory.call(navigator.storage);
+    rootDirs.add(dir);
+    const bytes = await fetchDesignBytes(relPath);
+    await writeOpfsRaw(dir, relPath, bytes);
+    const actualSha = await sha256Hex(bytes);
+    serverShas.set(relPath, actualSha);
+    const manifest = loadManifest();
+    manifest[relPath] = actualSha;
+    saveManifest(manifest);
+  }
+
+  const isDocOpen = !openCommand || openCommand === "doc.open" || openCommand === "file.open";
+  if (isDocOpen && !relPath.includes("/")) {
+    try {
+      const res = await window.solidcraft.request("engine.execute", {
+        command: "doc.open",
+        params: { path: `/opfs/${relPath}` },
+      });
+      try {
+        await window.solidcraft.request("ui.home", { open: false });
+      } catch {}
+      return res;
+    } catch {
+      // Fall through to live picker auto-open (handles files created after WASM boot).
+    }
+  }
+
+  if (isDocOpen) {
+    if (!triggerLiveSubfolderOpen(relPath)) {
+      throw new Error(`Unable to trigger live open for "${relPath}"`);
+    }
+    const targetBase = splitRelPath(relPath).base;
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      try {
+        const list = await window.solidcraft.request("engine.execute", { command: "document.list", params: {} });
+        const docs = list && Array.isArray(list.documents) ? list.documents : [];
+        const matched = docs.find((d) => d && d.active && typeof d.path === "string" && (d.path.endsWith(`/${targetBase}`) || d.name === targetBase || d.path === `/opfs/${relPath}`));
+        if (matched) {
+          try {
+            await window.solidcraft.request("ui.home", { open: false });
+          } catch {}
+          return { opened: true, path: relPath, document_id: matched.document_id };
+        }
+      } catch {}
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    throw new Error(`Timed out waiting for "${relPath}" to open in the browser viewport`);
+  }
+
+  return await window.solidcraft.request("engine.execute", {
+    command: openCommand,
+    params: { path: `/opfs/${relPath}` },
+  });
+}
+
+async function queryBrowserDesignState() {
+  try {
+    const rev = await window.solidcraft.request("document.revision", {});
+    if (rev && typeof rev.document_id === "string" && typeof rev.revision === "number") {
+      return { documentId: rev.document_id, revision: rev.revision };
+    }
+  } catch {}
+  return null;
+}
+
+async function executeMcpBridgeCommand(cmd) {
+  mcpControlInFlight++;
+  kickBackgroundRafPump();
+  try {
+    let result;
+    let capturedBase64 = "";
+
+    if (cmd.openRelPath && (cmd.openCommand === "doc.open" || cmd.openCommand === "file.open")) {
+      result = await openFileLiveFromServer(cmd.openRelPath, cmd.openCommand);
+    } else {
+      if (cmd.openRelPath && hasOpfs && window.isSecureContext) {
+        try {
+          const dir = await origGetDirectory.call(navigator.storage);
+          rootDirs.add(dir);
+          const bytes = await fetchDesignBytes(cmd.openRelPath);
+          await writeOpfsRaw(dir, cmd.openRelPath, bytes);
+        } catch {}
+      }
+
+      const uploadsBefore = completedOpfsUploads;
+      result = await window.solidcraft.request(cmd.method, cmd.params || {});
+
+      if (cmd.captureDownloadName) {
+        const bytes = await waitForMcpDownload(cmd.captureDownloadName, 10000);
+        if (cmd.saveSubfolderRelPath && hasOpfs && window.isSecureContext) {
+          try {
+            const dir = await origGetDirectory.call(navigator.storage);
+            rootDirs.add(dir);
+            await writeOpfsRaw(dir, cmd.saveSubfolderRelPath, bytes);
+            const actualSha = await sha256Hex(bytes);
+            serverShas.set(cmd.saveSubfolderRelPath, actualSha);
+            const manifest = loadManifest();
+            manifest[cmd.saveSubfolderRelPath] = actualSha;
+            saveManifest(manifest);
+          } catch (err) {
+            console.warn("[solidcraft-sync] failed caching MCP subfolder save in OPFS:", err);
+          }
+          try {
+            const rev = await window.solidcraft.request("document.revision", {});
+            if (rev && typeof rev.revision === "number") {
+              await window.solidcraft.request("document.saved", { revision: rev.revision });
+            }
+          } catch {}
+        }
+        capturedBase64 = uint8ToBase64(bytes);
+      }
+
+      if (cmd.saveOpfsName && hasOpfs && window.isSecureContext) {
+        const uploadDeadline = Date.now() + 5000;
+        while (completedOpfsUploads <= uploadsBefore && Date.now() < uploadDeadline) {
+          await new Promise((r) => setTimeout(r, 30));
+        }
+      }
+      if (cmd.awaitWrites) {
+        await waitForActiveWritesToSettle(5000);
+      }
+      if (isMutatingCadCommand(cmd.method, cmd.params)) {
+        try {
+          await window.solidcraft.request("ui.home", { open: false });
+        } catch {}
+      }
+    }
+
+    let docState = null;
+    if (cmd.method === "control.subscribe" && result && typeof result.document_id === "string" && typeof result.revision === "number") {
+      docState = { documentId: result.document_id, revision: result.revision };
+    } else if (isMutatingCadCommand(cmd.method, cmd.params)) {
+      docState = await queryBrowserDesignState();
+    }
+
+    const reply = { ok: true, result };
+    if (capturedBase64) reply.capturedBase64 = capturedBase64;
+    if (docState) {
+      reply.documentId = docState.documentId;
+      reply.revision = docState.revision;
+    }
+    return reply;
+  } catch (err) {
+    if (cmd.captureDownloadName) {
+      cancelMcpDownloadWaiter(cmd.captureDownloadName);
+    }
+    return {
+      ok: false,
+      error: err && err.message ? err.message : String(err),
+    };
+  } finally {
+    mcpControlInFlight = Math.max(0, mcpControlInFlight - 1);
+  }
+}
+
+function generateBridgeClientId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `tab-${crypto.randomUUID()}`;
+  }
+  const arr = new Uint8Array(16);
+  crypto.getRandomValues(arr);
+  return `tab-${Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+function startMcpControlBridgeLoop() {
+  const clientId = generateBridgeClientId();
+  let lastInteractionMs = 0;
+  let bridgeStopped = false;
+  let lastDocId = "";
+  let lastRev = 0;
+
+  const markInteraction = () => {
+    lastInteractionMs = Date.now();
+  };
+  window.addEventListener("focus", markInteraction);
+  window.addEventListener("pointerdown", markInteraction, { passive: true });
+  window.addEventListener("keydown", markInteraction, { passive: true });
+
+  window.addEventListener("pagehide", () => {
+    bridgeStopped = true;
+    try {
+      void fetch(apiUrl("api/control/disconnect"), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-SolidCraft-Sync": "1",
+        },
+        body: JSON.stringify({ clientId }),
+        keepalive: true,
+      });
+    } catch {}
+  });
+
+  const sendReply = async (reqId, payload) => {
+    if (payload.documentId) {
+      lastDocId = payload.documentId;
+      lastRev = payload.revision || 0;
+    }
+    try {
+      await fetch(apiUrl("api/control/reply"), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-SolidCraft-Sync": "1",
+        },
+        body: JSON.stringify({
+          clientId,
+          reqId,
+          ...payload,
+        }),
+      });
+    } catch (err) {
+      console.warn("[solidcraft-sync] failed sending MCP control reply:", err);
+    }
+  };
+
+  void (async () => {
+    while (!bridgeStopped) {
+      if (
+        window.solidcraft &&
+        typeof window.solidcraft.request === "function" &&
+        !document.getElementById("solidcraft_loading")
+      ) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+
+    while (!bridgeStopped) {
+      try {
+        const res = await fetch(apiUrl("api/control/poll"), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-SolidCraft-Sync": "1",
+          },
+          body: JSON.stringify({
+            clientId,
+            visible: document.visibilityState === "visible",
+            focused: typeof document.hasFocus === "function" ? document.hasFocus() : false,
+            lastInteractionMs,
+            documentId: lastDocId,
+            revision: lastRev,
+          }),
+        });
+        if (!res.ok) {
+          if (res.status === 404) {
+            // Live MCP bridge disabled on server.
+            return;
+          }
+          await new Promise((r) => setTimeout(r, 1500));
+          continue;
+        }
+        const data = await res.json();
+        if (data && data.command && data.command.reqId) {
+          const cmd = data.command;
+          // Immediately re-park the next poll before running cmd so concurrent
+          // read-only control queries do not block behind long CAD commands.
+          void executeMcpBridgeCommand(cmd).then((reply) => sendReply(cmd.reqId, reply));
+        }
+      } catch {
+        if (!bridgeStopped) {
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+      }
+    }
+  })();
+}
+
+installBackgroundRafPump();
+installMcpDownloadCapture();
 installHooks();
 normalizeLocalStoredPrefs();
 const prefsBootstrapPromise = bootstrapPrefsAndStartFileSync();
@@ -4102,6 +4615,7 @@ if (typeof window !== "undefined") {
   if (pendingOpenTarget) {
     void handlePendingOpenAfterBoot(pendingOpenTarget);
   }
+  startMcpControlBridgeLoop();
   window.addEventListener("focus", () => {
     void checkForRemoteUpdates();
   });

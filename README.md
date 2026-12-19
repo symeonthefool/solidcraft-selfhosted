@@ -104,10 +104,18 @@ Use the capability URL so no custom headers are required:
 }
 ```
 
-### Live Sync Between MCP and Open Browser Tabs
+### Live Browser Session Bridging (Real-Time Editing)
 
-- When an AI agent runs `file.save_as` (e.g., `{"path": "Enclosure.sc"}` inside `/data/designs`), the container writes `/data/designs/Enclosure.sc`.
-- Any open SolidCraft browser tab checks `/api/state` every few seconds (and immediately on window focus), downloads the new/updated file into OPFS automatically, and shows a compact **"Updated on server: Enclosure.sc — Open"** banner so clicking **Open** refreshes from the local cache and loads the agent's 3D model directly in the viewport.
+By default (`SOLIDCRAFT_MCP_LIVE_BRIDGE=true`), `/mcp` automatically bridges into your **active open SolidCraft browser tab** — just like connecting MCP to the desktop app:
+
+- **Tab open (`mcp.mode: "live-browser"`):** MCP attaches directly to your live in-browser session (including **unsaved drawings**), applies geometry edits and camera moves right in the viewport in real time, and captures live screenshots (including from background tabs). When multiple tabs are open, requests route to the focused/visible tab most recently interacted with and fail over cleanly if that tab closes.
+- **No tab open (`mcp.mode: "headless"`):** MCP transparently falls back to a warm headless `solidcraft-cli mcp --headless` session sharing `/data/designs/` using the same `Mcp-Session-Id`.
+- Set `SOLIDCRAFT_MCP_LIVE_BRIDGE=false` to force headless-only mode (automatically disabled when `SOLIDCRAFT_MCP_SESSION_DESIGNS=true` or `SOLIDCRAFT_MCP_BACKEND_URL` is set).
+
+### Saved-File Sync Between MCP and Open Browser Tabs
+
+- When an AI agent runs `file.save_as` (e.g., `{"path": "Enclosure.sc"}` or `{"path": "Brackets/Enclosure.sc"}` inside `/data/designs`), the container writes the file to `/data/designs/` with rolling backups on overwrite.
+- Any other open SolidCraft browser tab checks `/api/state` every few seconds (and immediately on window focus) and shows a compact **"Updated on server: Enclosure.sc — Open"** banner so clicking **Open** loads the updated 3D model directly in the viewport.
 
 ---
 
@@ -163,7 +171,9 @@ curl -s http://localhost:8080/api/healthz | jq .mcp
 Example fields:
 - `mcp.enabled`: whether the MCP server is enabled
 - `mcp.ready`: whether `solidcraft-cli mcp` is accepting requests
-- `mcp.renderGpu`: whether `--render-gpu` is active
+- `mcp.mode`: active routing mode (`"live-browser"` when a browser tab is connected, `"headless"` otherwise)
+- `mcp.liveClients`: number of connected SolidCraft browser tabs available for live bridging
+- `mcp.renderGpu`: whether `--render-gpu` is active (headless mode)
 - `mcp.gpu`: output from `solidcraft-cli gpu` (`landsOn`, `renderer`, `chosen` adapter)
 
 ---

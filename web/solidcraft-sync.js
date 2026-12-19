@@ -223,7 +223,46 @@ function isActivelyWriting(name) {
 const serverShas = new Map();
 let currentPrefsRevision = 0;
 let prefsTimer = null;
+let deferredPrefsTimer = null;
+let prefsPushInFlight = 0;
+let prefsPushDeferredUntilSettled = false;
+let lastSyncedPrefsItems = null;
 let reloadBannerEl = null;
+
+function clearDeferredPrefsTimer() {
+  if (deferredPrefsTimer !== null) {
+    clearTimeout(deferredPrefsTimer);
+    deferredPrefsTimer = null;
+  }
+}
+
+function scheduleDeferredPrefsFlush() {
+  if (deferredPrefsTimer !== null) return;
+  deferredPrefsTimer = setTimeout(async () => {
+    deferredPrefsTimer = null;
+    if (!prefsPushDeferredUntilSettled) return;
+    const dlg = await getPreferencesDialogState();
+    if (dlg && dlg.applyEnabled) {
+      scheduleDeferredPrefsFlush();
+      return;
+    }
+    await pushPrefsToServer(false);
+  }, 1000);
+}
+
+function getStoredPrefsRevision() {
+  const stored = Number(safeGetItem(PREFS_REV_STORAGE_KEY)) || 0;
+  if (stored > currentPrefsRevision) {
+    currentPrefsRevision = stored;
+  }
+  return currentPrefsRevision;
+}
+
+function setStoredPrefsRevision(rev) {
+  if (typeof rev !== "number" || !Number.isFinite(rev)) return;
+  currentPrefsRevision = rev;
+  safeSetItem(PREFS_REV_STORAGE_KEY, String(rev));
+}
 let toastTimer = null;
 let bootstrapDone = false;
 let initialSyncCompleted = false;
@@ -724,16 +763,130 @@ function rewriteRecentDesignInLocalPrefs(oldRelPath, newRelPathOrNull) {
   }
 }
 
+function sortJsonKeys(val) {
+  if (Array.isArray(val)) {
+    return val.map(sortJsonKeys);
+  }
+  if (val && typeof val === "object") {
+    const out = {};
+    for (const k of Object.keys(val).sort()) {
+      out[k] = sortJsonKeys(val[k]);
+    }
+    return out;
+  }
+  return val;
+}
+
+function canonicalizeJsonString(rawStr) {
+  if (typeof rawStr !== "string") return rawStr;
+  try {
+    return JSON.stringify(sortJsonKeys(JSON.parse(rawStr)));
+  } catch {
+    return rawStr;
+  }
+}
+
+function areSyncedPrefValuesEqual(key, a, b) {
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  if (SOLIDCRAFT_PREFS_KEYS.has(key)) {
+    const normA = normalizeSolidcraftPrefsString(a, { forServer: false });
+    const normB = normalizeSolidcraftPrefsString(b, { forServer: false });
+    return canonicalizeJsonString(normA) === canonicalizeJsonString(normB);
+  }
+  if (key === "solidcraft.view-memory") {
+    return canonicalizeJsonString(a) === canonicalizeJsonString(b);
+  }
+  return a === b;
+}
+
+async function getPreferencesDialogState() {
+  if (
+    typeof window === "undefined" ||
+    !window.solidcraft ||
+    typeof window.solidcraft.request !== "function" ||
+    (typeof document !== "undefined" && document.getElementById("solidcraft_loading"))
+  ) {
+    return null;
+  }
+  let timer = null;
+  try {
+    const res = await Promise.race([
+      window.solidcraft.request("ui.prefs", {}),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), 600);
+      }),
+    ]);
+    if (res && typeof res === "object") {
+      return {
+        open: res.dialog !== null && res.dialog !== undefined,
+        dialog: res.dialog || null,
+        applyEnabled: Boolean(res.apply_enabled),
+      };
+    }
+  } catch {
+    // Ignore transient control API errors while WASM is busy.
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+  return null;
+}
+
+function computeMergedServerPrefValue(key, items, oldVal) {
+  const hasNew = Object.prototype.hasOwnProperty.call(items, key) && typeof items[key] === "string";
+  let newVal = hasNew ? items[key] : null;
+  if (newVal !== null && SOLIDCRAFT_PREFS_KEYS.has(key)) {
+    newVal = normalizeSolidcraftPrefsString(newVal, { forServer: false });
+    if (oldVal !== null) {
+      newVal = mergeLocalSubfolderEntriesIntoPrefsString(newVal, oldVal);
+    }
+  }
+  return newVal;
+}
+
+function hasSemanticServerPrefsDiff(prefs) {
+  if (!prefs || typeof prefs.revision !== "number") return false;
+  const items = prefs.items && typeof prefs.items === "object" ? prefs.items : {};
+  for (const key of SYNCED_PREF_KEYS) {
+    const oldVal = safeGetItem(key);
+    const newVal = computeMergedServerPrefValue(key, items, oldVal);
+    if (!areSyncedPrefValuesEqual(key, oldVal, newVal)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function collectLocalSyncedPrefs(options = { forServer: true }) {
+  const forServer = Boolean(options && options.forServer);
   const items = {};
   for (const key of SYNCED_PREF_KEYS) {
     let val = safeGetItem(key);
     if (val !== null) {
       if (SOLIDCRAFT_PREFS_KEYS.has(key)) {
         val = normalizeSolidcraftPrefsString(val, options);
+        if (forServer) {
+          val = canonicalizeJsonString(val);
+        }
+      } else if (forServer && key === "solidcraft.view-memory") {
+        val = canonicalizeJsonString(val);
       }
       items[key] = val;
     }
+  }
+  if (
+    forServer &&
+    Object.prototype.hasOwnProperty.call(items, "solidcraft.prefs") &&
+    Object.prototype.hasOwnProperty.call(items, "solidcraft.loading-tone")
+  ) {
+    try {
+      const parsed = JSON.parse(items["solidcraft.prefs"]);
+      if (parsed && typeof parsed === "object" && typeof parsed.dark === "boolean") {
+        items["solidcraft.loading-tone"] = parsed.dark ? "dark" : "light";
+      }
+    } catch {}
   }
   return items;
 }
@@ -744,15 +897,8 @@ function applyServerPrefs(prefs, emitStorageEvents) {
 
   for (const key of SYNCED_PREF_KEYS) {
     const oldVal = safeGetItem(key);
-    const hasNew = Object.prototype.hasOwnProperty.call(items, key) && typeof items[key] === "string";
-    let newVal = hasNew ? items[key] : null;
-    if (newVal !== null && SOLIDCRAFT_PREFS_KEYS.has(key)) {
-      newVal = normalizeSolidcraftPrefsString(newVal, { forServer: false });
-      if (oldVal !== null) {
-        newVal = mergeLocalSubfolderEntriesIntoPrefsString(newVal, oldVal);
-      }
-    }
-    if (oldVal === newVal) continue;
+    const newVal = computeMergedServerPrefValue(key, items, oldVal);
+    if (areSyncedPrefValuesEqual(key, oldVal, newVal)) continue;
 
     if (newVal === null) {
       safeRemoveItem(key);
@@ -774,29 +920,47 @@ function applyServerPrefs(prefs, emitStorageEvents) {
     }
   }
 
-  currentPrefsRevision = prefs.revision;
-  safeSetItem(PREFS_REV_STORAGE_KEY, String(prefs.revision));
+  setStoredPrefsRevision(prefs.revision);
+  lastSyncedPrefsItems = collectLocalSyncedPrefs({ forServer: true });
   applyLoadingToneFromLocalStorage();
 }
 
 async function pushPrefsToServer(keepalive = false) {
+  if (!keepalive) {
+    const dlg = await getPreferencesDialogState();
+    if (dlg && dlg.applyEnabled) {
+      prefsPushDeferredUntilSettled = true;
+      scheduleDeferredPrefsFlush();
+      return;
+    }
+  }
+  prefsPushDeferredUntilSettled = false;
+  clearDeferredPrefsTimer();
+
   const items = collectLocalSyncedPrefs({ forServer: true });
+  if (lastSyncedPrefsItems !== null && prefsItemsEqual(items, lastSyncedPrefsItems)) {
+    return;
+  }
+  const bodyStr = JSON.stringify({ items });
+  prefsPushInFlight++;
   try {
     const res = await fetch(apiUrl("api/prefs"), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ items }),
-      keepalive,
+      body: bodyStr,
+      keepalive: Boolean(keepalive && bodyStr.length <= 60000),
     });
     if (res.ok) {
       const data = await res.json();
+      lastSyncedPrefsItems = items;
       if (typeof data.revision === "number") {
-        currentPrefsRevision = data.revision;
-        safeSetItem(PREFS_REV_STORAGE_KEY, String(data.revision));
+        setStoredPrefsRevision(data.revision);
       }
     }
   } catch (err) {
     console.warn("[solidcraft-sync] failed to save prefs:", err);
+  } finally {
+    prefsPushInFlight--;
   }
 }
 
@@ -1131,7 +1295,9 @@ function normalizePrefsItemsForCompare(items) {
     if (!Object.prototype.hasOwnProperty.call(items, key) || typeof items[key] !== "string") continue;
     let val = items[key];
     if (SOLIDCRAFT_PREFS_KEYS.has(key)) {
-      val = normalizeSolidcraftPrefsString(val, { forServer: true });
+      val = canonicalizeJsonString(normalizeSolidcraftPrefsString(val, { forServer: true }));
+    } else if (key === "solidcraft.view-memory") {
+      val = canonicalizeJsonString(val);
     }
     out[key] = val;
   }
@@ -1149,7 +1315,36 @@ function prefsItemsEqual(a, b) {
 
 async function reconcilePrefsOnConnect(serverPrefs, emitStorageEvents) {
   if (!serverPrefs || typeof serverPrefs.revision !== "number") return;
-  if (serverPrefs.revision > currentPrefsRevision) {
+  if (emitStorageEvents && prefsPushDeferredUntilSettled) {
+    const dlg = await getPreferencesDialogState();
+    if (dlg && dlg.applyEnabled) {
+      return;
+    }
+    prefsPushDeferredUntilSettled = false;
+    clearDeferredPrefsTimer();
+    const currentLocal = collectLocalSyncedPrefs({ forServer: true });
+    if (lastSyncedPrefsItems === null || !prefsItemsEqual(currentLocal, lastSyncedPrefsItems)) {
+      await pushPrefsToServer(false);
+      return;
+    }
+  }
+  if (emitStorageEvents && (prefsTimer !== null || prefsPushInFlight > 0)) {
+    return;
+  }
+  const localRev = getStoredPrefsRevision();
+  if (serverPrefs.revision > localRev) {
+    if (emitStorageEvents) {
+      if (!hasSemanticServerPrefsDiff(serverPrefs)) {
+        setStoredPrefsRevision(serverPrefs.revision);
+        lastSyncedPrefsItems = collectLocalSyncedPrefs({ forServer: true });
+        applyLoadingToneFromLocalStorage();
+        return;
+      }
+      const dlg = await getPreferencesDialogState();
+      if (dlg && (dlg.open || dlg.applyEnabled)) {
+        return;
+      }
+    }
     applyServerPrefs(serverPrefs, emitStorageEvents);
     return;
   }
@@ -1159,8 +1354,8 @@ async function reconcilePrefsOnConnect(serverPrefs, emitStorageEvents) {
   if (!prefsItemsEqual(localItems, serverItems) && (Object.keys(localItems).length > 0 || serverPrefs.revision > 0)) {
     await pushPrefsToServer(false);
   } else {
-    currentPrefsRevision = serverPrefs.revision;
-    safeSetItem(PREFS_REV_STORAGE_KEY, String(serverPrefs.revision));
+    setStoredPrefsRevision(serverPrefs.revision);
+    lastSyncedPrefsItems = localItems;
     applyLoadingToneFromLocalStorage();
   }
 }
@@ -1705,7 +1900,7 @@ function installHooks() {
       if (SOLIDCRAFT_PREFS_KEYS.has(key)) {
         trackDiskIdsFromPrefs(strVal);
       }
-      if (prev !== strVal) {
+      if (!areSyncedPrefValuesEqual(key, prev, strVal)) {
         schedulePrefsPush();
       }
       return;

@@ -35,6 +35,7 @@ const (
 	maxControlReqBody     = 16 << 20
 	controlPollWait       = 20 * time.Second
 	controlStaleAfter     = 6 * time.Second
+	controlDisconnectTTL  = 15 * time.Second
 	maxVirtualSessions    = 256
 )
 
@@ -104,8 +105,17 @@ type browserClient struct {
 	lastSeen          time.Time
 	pollWaiters       int
 	cmdCh             chan *bridgeCommand
+	stopCh            chan struct{}
+	stopped           bool
 	documentID        string
 	revision          int64
+}
+
+func (c *browserClient) closeStopLocked() {
+	if !c.stopped {
+		c.stopped = true
+		close(c.stopCh)
+	}
 }
 
 type tcpSubscriber struct {
@@ -157,6 +167,7 @@ type ControlBridge struct {
 
 	mu               sync.Mutex
 	clients          map[string]*browserClient
+	disconnected     map[string]time.Time
 	lastUsedClientID string
 	pending          map[string]*pendingBridgeReq
 	subscribers      map[*tcpSubscriber]struct{}
@@ -198,6 +209,7 @@ func NewControlBridge(designsDir, cliBin string, saveDesignFn func(relPath strin
 		scratchRoot:  scratchRoot,
 		saveDesignFn: saveDesignFn,
 		clients:      make(map[string]*browserClient),
+		disconnected: make(map[string]time.Time),
 		pending:      make(map[string]*pendingBridgeReq),
 		subscribers:  make(map[*tcpSubscriber]struct{}),
 		tcpConns:     make(map[net.Conn]struct{}),
@@ -239,12 +251,18 @@ func (b *ControlBridge) pruneStaleClientsLocked(now time.Time) bool {
 	removed := false
 	for id, c := range b.clients {
 		if c.pollWaiters == 0 && now.Sub(c.lastSeen) > controlStaleAfter {
+			c.closeStopLocked()
 			delete(b.clients, id)
 			if b.lastUsedClientID == id {
 				b.lastUsedClientID = ""
 			}
 			b.cancelClientPendingLocked(id, "browser tab disconnected")
 			removed = true
+		}
+	}
+	for id, ts := range b.disconnected {
+		if now.Sub(ts) > controlDisconnectTTL {
+			delete(b.disconnected, id)
 		}
 	}
 	return removed
@@ -367,11 +385,18 @@ func (b *ControlBridge) HandlePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b.pruneStaleClientsLocked(now)
+	if discAt, ok := b.disconnected[req.ClientID]; ok && now.Sub(discAt) <= controlDisconnectTTL {
+		b.mu.Unlock()
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, map[string]any{"command": nil})
+		return
+	}
 	c, ok := b.clients[req.ClientID]
 	if !ok {
 		c = &browserClient{
-			id:    req.ClientID,
-			cmdCh: make(chan *bridgeCommand, 16),
+			id:     req.ClientID,
+			cmdCh:  make(chan *bridgeCommand, 16),
+			stopCh: make(chan struct{}),
 		}
 		b.clients[req.ClientID] = c
 	}
@@ -387,6 +412,7 @@ func (b *ControlBridge) HandlePoll(w http.ResponseWriter, r *http.Request) {
 		stateChanged = true
 	}
 	cmdCh := c.cmdCh
+	clientStopCh := c.stopCh
 	b.mu.Unlock()
 
 	if stateChanged {
@@ -410,6 +436,9 @@ func (b *ControlBridge) HandlePoll(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, map[string]any{"command": cmd})
 	case <-timer.C:
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, map[string]any{"command": nil})
+	case <-clientStopCh:
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, map[string]any{"command": nil})
 	case <-r.Context().Done():
@@ -492,8 +521,33 @@ func (b *ControlBridge) HandleDisconnect(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	now := time.Now()
 	b.mu.Lock()
-	delete(b.clients, req.ClientID)
+	b.disconnected[req.ClientID] = now
+	if len(b.disconnected) > 512 {
+		for id, ts := range b.disconnected {
+			if now.Sub(ts) > controlDisconnectTTL {
+				delete(b.disconnected, id)
+			}
+		}
+		if len(b.disconnected) > 512 {
+			var oldestID string
+			var oldestTS time.Time
+			for id, ts := range b.disconnected {
+				if oldestID == "" || ts.Before(oldestTS) {
+					oldestID = id
+					oldestTS = ts
+				}
+			}
+			if oldestID != "" {
+				delete(b.disconnected, oldestID)
+			}
+		}
+	}
+	if c, ok := b.clients[req.ClientID]; ok {
+		c.closeStopLocked()
+		delete(b.clients, req.ClientID)
+	}
 	if b.lastUsedClientID == req.ClientID {
 		b.lastUsedClientID = ""
 	}

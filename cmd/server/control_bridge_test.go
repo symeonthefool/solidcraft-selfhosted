@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -268,17 +269,38 @@ func TestControlBridgeTCPProtocolAndTabPriority(t *testing.T) {
 	mux.HandleFunc("/api/control/reply", cb.HandleReply)
 	mux.HandleFunc("/api/control/disconnect", cb.HandleDisconnect)
 	ts := httptest.NewServer(mux)
-	defer ts.Close()
 
 	var wg sync.WaitGroup
 	var handledBy sync.Map
+	stopHidden := make(chan struct{})
+	stopFocused := make(chan struct{})
+	var closeHiddenOnce sync.Once
+	var closeFocusedOnce sync.Once
+	closeHidden := func() { closeHiddenOnce.Do(func() { close(stopHidden) }) }
+	closeFocused := func() { closeFocusedOnce.Do(func() { close(stopFocused) }) }
+
+	t.Cleanup(func() {
+		closeFocused()
+		closeHidden()
+		cb.Close()
+		ts.CloseClientConnections()
+		wg.Wait()
+		ts.Close()
+	})
+
 	startTab := func(clientID string, visible, focused bool, lastInteraction int64, stopCh <-chan struct{}) {
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-stopCh
+			cancel()
+		}()
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer cancel()
 			for {
 				select {
-				case <-stopCh:
+				case <-ctx.Done():
 					return
 				default:
 				}
@@ -288,7 +310,7 @@ func TestControlBridgeTCPProtocolAndTabPriority(t *testing.T) {
 					"focused":           focused,
 					"lastInteractionMs": lastInteraction,
 				})
-				req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/control/poll", bytes.NewReader(rawPoll))
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/control/poll", bytes.NewReader(rawPoll))
 				if err != nil {
 					return
 				}
@@ -319,7 +341,7 @@ func TestControlBridgeTCPProtocolAndTabPriority(t *testing.T) {
 					"documentId": "doc-1",
 					"revision":   1,
 				})
-				repReq, err := http.NewRequest(http.MethodPost, ts.URL+"/api/control/reply", bytes.NewReader(rawRep))
+				repReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/control/reply", bytes.NewReader(rawRep))
 				if err != nil {
 					return
 				}
@@ -334,8 +356,6 @@ func TestControlBridgeTCPProtocolAndTabPriority(t *testing.T) {
 		}()
 	}
 
-	stopHidden := make(chan struct{})
-	stopFocused := make(chan struct{})
 	startTab("tab-hidden", false, false, 100, stopHidden)
 	startTab("tab-focused", true, true, 50, stopFocused)
 
@@ -364,10 +384,49 @@ func TestControlBridgeTCPProtocolAndTabPriority(t *testing.T) {
 		t.Fatalf("expected design.changed rev 2, got err=%v line=%q", err, evLine)
 	}
 
-	// Disconnect tab-focused; next command must route to tab-hidden.
-	close(stopFocused)
+	// Verify an active long-poll wakes immediately on HandleDisconnect.
+	wakeStart := time.Now()
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		resp := postBridgeJSON(t, ts.URL+"/api/control/poll", map[string]any{
+			"clientId": "tab-focused",
+			"visible":  true,
+			"focused":  true,
+		}, true)
+		resp.Body.Close()
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	// Disconnect tab-focused; active poll must wake promptly, late poll must not re-register,
+	// and next command must route to tab-hidden.
+	closeFocused()
 	disc := postBridgeJSON(t, ts.URL+"/api/control/disconnect", map[string]any{"clientId": "tab-focused"}, true)
 	disc.Body.Close()
+
+	select {
+	case <-pollDone:
+		if elapsed := time.Since(wakeStart); elapsed > 2*time.Second {
+			t.Fatalf("active long-poll took too long to wake on disconnect: %v", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("active long-poll did not wake immediately on HandleDisconnect")
+	}
+
+	latePollStart := time.Now()
+	lateResp := postBridgeJSON(t, ts.URL+"/api/control/poll", map[string]any{
+		"clientId":          "tab-focused",
+		"visible":           true,
+		"focused":           true,
+		"lastInteractionMs": 99999,
+	}, true)
+	lateResp.Body.Close()
+	if elapsed := time.Since(latePollStart); elapsed > 2*time.Second {
+		t.Fatalf("late poll from disconnected client blocked for %v", elapsed)
+	}
+	if got := cb.LiveClientCount(); got != 1 {
+		t.Fatalf("LiveClientCount after disconnect + late poll = %d, want 1", got)
+	}
 
 	revReply := send(map[string]any{"id": 4, "method": "document.revision", "params": map[string]any{}})
 	if revReply["ok"] != true {
@@ -376,11 +435,6 @@ func TestControlBridgeTCPProtocolAndTabPriority(t *testing.T) {
 	if who, _ := handledBy.Load("document.revision"); who != "tab-hidden" {
 		t.Fatalf("expected tab-hidden after failover, got %v", who)
 	}
-
-	close(stopHidden)
-	cb.Close()
-	ts.CloseClientConnections()
-	wg.Wait()
 }
 
 func TestMCPSessionRouterTransitionsAndRetry(t *testing.T) {
@@ -543,16 +597,30 @@ printf '{"bytes":19,"height":480,"width":640,"renderer":"gpu-software","labels":
 	mux.HandleFunc("/api/control/poll", cb.HandlePoll)
 	mux.HandleFunc("/api/control/reply", cb.HandleReply)
 	ts := httptest.NewServer(mux)
-	defer ts.Close()
 
 	stopTab := make(chan struct{})
+	var closeTabOnce sync.Once
+	closeTab := func() { closeTabOnce.Do(func() { close(stopTab) }) }
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-stopTab
+		cancel()
+	}()
 	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		closeTab()
+		cb.Close()
+		ts.CloseClientConnections()
+		wg.Wait()
+		ts.Close()
+	})
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer cancel()
 		for {
 			select {
-			case <-stopTab:
+			case <-ctx.Done():
 				return
 			default:
 			}
@@ -562,7 +630,7 @@ printf '{"bytes":19,"height":480,"width":640,"renderer":"gpu-software","labels":
 				"focused":           false,
 				"lastInteractionMs": 10,
 			})
-			req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/control/poll", bytes.NewReader(rawPoll))
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/control/poll", bytes.NewReader(rawPoll))
 			if err != nil {
 				return
 			}
@@ -609,7 +677,7 @@ printf '{"bytes":19,"height":480,"width":640,"renderer":"gpu-software","labels":
 				"ok":       true,
 				"result":   result,
 			})
-			repReq, err := http.NewRequest(http.MethodPost, ts.URL+"/api/control/reply", bytes.NewReader(rawRep))
+			repReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/control/reply", bytes.NewReader(rawRep))
 			if err != nil {
 				return
 			}
@@ -732,9 +800,4 @@ printf '{"bytes":19,"height":480,"width":640,"renderer":"gpu-software","labels":
 	if err != nil || !strings.Contains(badLine, `"ok":false`) {
 		t.Fatalf("expected path rejection for /etc/passwd, got err=%v line=%q", err, badLine)
 	}
-
-	close(stopTab)
-	cb.Close()
-	ts.CloseClientConnections()
-	wg.Wait()
 }

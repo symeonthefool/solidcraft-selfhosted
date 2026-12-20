@@ -4503,6 +4503,7 @@ function startMcpControlBridgeLoop() {
   const clientId = generateBridgeClientId();
   let lastInteractionMs = 0;
   let bridgeStopped = false;
+  let pollAbort = null;
   let lastDocId = "";
   let lastRev = 0;
 
@@ -4515,6 +4516,11 @@ function startMcpControlBridgeLoop() {
 
   window.addEventListener("pagehide", () => {
     bridgeStopped = true;
+    if (pollAbort) {
+      try {
+        pollAbort.abort();
+      } catch {}
+    }
     try {
       void fetch(apiUrl("api/control/disconnect"), {
         method: "POST",
@@ -4565,6 +4571,7 @@ function startMcpControlBridgeLoop() {
 
     while (!bridgeStopped) {
       try {
+        pollAbort = typeof AbortController === "function" ? new AbortController() : null;
         const res = await fetch(apiUrl("api/control/poll"), {
           method: "POST",
           headers: {
@@ -4579,7 +4586,9 @@ function startMcpControlBridgeLoop() {
             documentId: lastDocId,
             revision: lastRev,
           }),
+          signal: pollAbort ? pollAbort.signal : undefined,
         });
+        pollAbort = null;
         if (!res.ok) {
           if (res.status === 404) {
             // Live MCP bridge disabled on server.
@@ -4596,6 +4605,7 @@ function startMcpControlBridgeLoop() {
           void executeMcpBridgeCommand(cmd).then((reply) => sendReply(cmd.reqId, reply));
         }
       } catch {
+        pollAbort = null;
         if (!bridgeStopped) {
           await new Promise((r) => setTimeout(r, 1500));
         }
